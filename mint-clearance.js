@@ -5,89 +5,104 @@ const { HttpsProxyAgent } = require('https-proxy-agent');
 const RENDER_URL = process.env.RENDER_URL;
 const ADMIN_SECRET = process.env.ADMIN_SECRET;
 
+// Verified fast feeds (Proxifly updates every 5 mins; GetFreeProxy GitHub updates hourly)
 const PROXY_FEEDS = [
     'https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/https/data.txt',
-    'https://cdn.jsdelivr.net/gh/proxyscrape/free-proxy-list@main/proxies/protocols/https/data.txt',
+    'https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/http/data.txt',
+    'https://raw.githubusercontent.com/wiki/gfpcom/free-proxy-list/lists/https.txt',
 ];
 
 async function fetchProxyList() {
     const set = new Set();
     for (const url of PROXY_FEEDS) {
         try {
-            const res = await fetch(url);
+            const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
             if (!res.ok) continue;
             const text = await res.text();
-            for (const line of text.split(/\r?\n/)) {
-                const trimmed = line.trim();
-                if (trimmed && /^https?:\/\/.+:\d+$/i.test(trimmed)) {
-                    set.add(trimmed);
+            const lines = text.split(/\r?\n/);
+
+            // Grab up to 300 random entries per feed so huge lists parse instantly
+            const step = Math.max(1, Math.floor(lines.length / 300));
+            for (let i = 0; i < lines.length; i += step) {
+                let line = lines[i].trim();
+                if (!line) continue;
+                if (/^\d+\.\d+\.\d+\.\d+:\d+$/.test(line)) line = `http://${line}`;
+                if (/^https?:\/\/[^/\s]+:\d+$/i.test(line)) {
+                    set.add(line);
                 }
             }
-        } catch {}
+        } catch (err) {
+            console.log(`⚠️ Feed skipped (${url.split('/').slice(-2).join('/')}): ${err.message}`);
+        }
     }
     return [...set].sort(() => Math.random() - 0.5);
 }
 
-function testProxy(proxyUrl, timeoutMs = 2500) {
+// Hard wall-clock timeout so dead proxies can NEVER hang the script
+function testProxy(proxyUrl, timeoutMs = 3000) {
     return new Promise((resolve) => {
         const start = Date.now();
-        const req = https.request(
-            {
-                hostname: 'anything.rip',
-                port: 443,
-                path: '/favicon.ico',
-                method: 'HEAD',
-                agent: new HttpsProxyAgent(proxyUrl),
-                timeout: timeoutMs,
-            },
-            (res) => {
-                res.resume();
-                resolve(res.statusCode < 500 ? { proxyUrl, ms: Date.now() - start } : null);
-            }
-        );
-        req.on('timeout', () => { req.destroy(); resolve(null); });
-        req.on('error', () => resolve(null));
-        req.end();
+        let settled = false;
+        const agent = new HttpsProxyAgent(proxyUrl);
+
+        const done = (result) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            try { req.destroy(); } catch {}
+            try { agent.destroy(); } catch {}
+            resolve(result);
+        };
+
+        const timer = setTimeout(() => done(null), timeoutMs);
+
+        let req;
+        try {
+            req = https.request(
+                {
+                    hostname: 'anything.rip',
+                    port: 443,
+                    path: '/favicon.ico',
+                    method: 'HEAD',
+                    agent,
+                },
+                (res) => {
+                    res.resume();
+                    done(res.statusCode < 500 ? { proxyUrl, ms: Date.now() - start } : null);
+                }
+            );
+            req.on('error', () => done(null));
+            req.end();
+        } catch {
+            done(null);
+        }
     });
 }
 
-// Races batches of 40 and stops IMMEDIATELY once `needed` fast proxies pass
 async function findWorkingProxies(needed = 3, maxToTest = 120) {
-    console.log('🌐 Fetching live free HTTPS proxy lists...');
+    console.log('🌐 Fetching live proxy lists (Proxifly + GetFreeProxy)...');
     const all = (await fetchProxyList()).slice(0, maxToTest);
-    console.log(`⚡ Racing up to ${all.length} proxies (stopping as soon as ${needed} respond)...`);
+    console.log(`⚡ Loaded ${all.length} candidates. Testing in 3s batches...`);
 
     const working = [];
+    const batchSize = 40;
 
-    for (let i = 0; i < all.length && working.length < needed; i += 40) {
-        const batch = all.slice(i, i + 40);
+    for (let i = 0; i < all.length && working.length < needed; i += batchSize) {
+        const batchNum = Math.floor(i / batchSize) + 1;
+        const batch = all.slice(i, i + batchSize);
+        console.log(`🔎 Batch ${batchNum} (${batch.length} proxies)...`);
 
-        await new Promise((resolve) => {
-            let pending = batch.length;
-            let done = false;
-
-            const finish = () => {
-                if (!done) {
-                    done = true;
-                    resolve();
-                }
-            };
-
-            for (const proxyUrl of batch) {
-                testProxy(proxyUrl, 2500).then((result) => {
-                    if (result && working.length < needed) {
-                        working.push(result);
-                        console.log(`  ✅ Fast proxy (${result.ms}ms): ${result.proxyUrl}`);
-                        if (working.length >= needed) return finish();
-                    }
-                    if (--pending === 0) finish();
-                });
+        const results = await Promise.all(batch.map((p) => testProxy(p, 3000)));
+        for (const r of results) {
+            if (r) {
+                working.push(r);
+                console.log(`  ✅ Alive (${r.ms}ms): ${r.proxyUrl}`);
             }
-        });
+        }
     }
 
     working.sort((a, b) => a.ms - b.ms);
-    return working.map((w) => w.proxyUrl);
+    return working.slice(0, needed).map((w) => w.proxyUrl);
 }
 
 async function tryClickTurnstile(page) {
@@ -107,7 +122,7 @@ async function tryClickTurnstile(page) {
 }
 
 async function mintWithProxy(proxyUrl) {
-    console.log(`🔐 Trying proxy: ${proxyUrl}`);
+    console.log(`🔐 Trying proxy in Chrome: ${proxyUrl}`);
     const context = await chromium.launchPersistentContext(`/tmp/profile-${Date.now()}`, {
         headless: false,
         channel: 'chrome',
@@ -166,7 +181,7 @@ async function run() {
             const text = await res.text();
             console.log(`🚀 Render response (${res.status}):`, text);
             if (!res.ok) throw new Error(`Render rejected update: HTTP ${res.status}`);
-            return;
+            process.exit(0);
         }
     }
 
