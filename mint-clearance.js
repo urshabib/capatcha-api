@@ -5,7 +5,6 @@ const { HttpsProxyAgent } = require('https-proxy-agent');
 const RENDER_URL = process.env.RENDER_URL;
 const ADMIN_SECRET = process.env.ADMIN_SECRET;
 
-// Live HTTPS (CONNECT-capable) proxy feeds updated every 5 minutes
 const PROXY_FEEDS = [
     'https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/https/data.txt',
     'https://cdn.jsdelivr.net/gh/proxyscrape/free-proxy-list@main/proxies/protocols/https/data.txt',
@@ -29,7 +28,7 @@ async function fetchProxyList() {
     return [...set].sort(() => Math.random() - 0.5);
 }
 
-function testProxy(proxyUrl, timeoutMs = 4500) {
+function testProxy(proxyUrl, timeoutMs = 2500) {
     return new Promise((resolve) => {
         const start = Date.now();
         const req = https.request(
@@ -52,18 +51,39 @@ function testProxy(proxyUrl, timeoutMs = 4500) {
     });
 }
 
-async function findWorkingProxies(limit = 5) {
+// Races batches of 40 and stops IMMEDIATELY once `needed` fast proxies pass
+async function findWorkingProxies(needed = 3, maxToTest = 120) {
     console.log('🌐 Fetching live free HTTPS proxy lists...');
-    const all = await fetchProxyList();
-    console.log(`📋 Loaded ${all.length} candidate proxies. Testing batches...`);
+    const all = (await fetchProxyList()).slice(0, maxToTest);
+    console.log(`⚡ Racing up to ${all.length} proxies (stopping as soon as ${needed} respond)...`);
 
     const working = [];
-    for (let i = 0; i < Math.min(all.length, 150) && working.length < limit; i += 25) {
-        const batch = all.slice(i, i + 25);
-        const results = await Promise.all(batch.map((p) => testProxy(p)));
-        for (const r of results) {
-            if (r) working.push(r);
-        }
+
+    for (let i = 0; i < all.length && working.length < needed; i += 40) {
+        const batch = all.slice(i, i + 40);
+
+        await new Promise((resolve) => {
+            let pending = batch.length;
+            let done = false;
+
+            const finish = () => {
+                if (!done) {
+                    done = true;
+                    resolve();
+                }
+            };
+
+            for (const proxyUrl of batch) {
+                testProxy(proxyUrl, 2500).then((result) => {
+                    if (result && working.length < needed) {
+                        working.push(result);
+                        console.log(`  ✅ Fast proxy (${result.ms}ms): ${result.proxyUrl}`);
+                        if (working.length >= needed) return finish();
+                    }
+                    if (--pending === 0) finish();
+                });
+            }
+        });
     }
 
     working.sort((a, b) => a.ms - b.ms);
@@ -98,14 +118,14 @@ async function mintWithProxy(proxyUrl) {
 
     const page = await context.newPage();
     try {
-        await page.goto('https://anything.rip/', { waitUntil: 'domcontentloaded', timeout: 25000 });
+        await page.goto('https://anything.rip/', { waitUntil: 'domcontentloaded', timeout: 20000 });
         const input = page.locator('#_08e130, textarea, input[type="url"], input[type="text"]').first();
         await input.waitFor({ state: 'visible', timeout: 15000 });
         await input.fill('https://youtu.be/pCa9_1ARPgs');
         await page.waitForTimeout(2000);
         await page.locator('button[type="submit"], form button').first().click();
 
-        for (let i = 0; i < 30; i++) {
+        for (let i = 0; i < 25; i++) {
             const cookies = await context.cookies('https://anything.rip');
             const found = cookies.find((c) => c.name === 'clearance');
             if (found) return found.value;
@@ -126,12 +146,10 @@ async function run() {
         throw new Error('Missing RENDER_URL or ADMIN_SECRET env vars');
     }
 
-    const workingProxies = await findWorkingProxies(5);
+    const workingProxies = await findWorkingProxies(3, 120);
     if (!workingProxies.length) {
         throw new Error('No working free HTTPS proxies found in this run.');
     }
-
-    console.log(`✅ Found ${workingProxies.length} fast proxies:`, workingProxies);
 
     for (const proxyUrl of workingProxies) {
         const clearance = await mintWithProxy(proxyUrl);
