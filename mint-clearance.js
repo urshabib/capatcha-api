@@ -61,7 +61,7 @@ function testProxy(proxyUrl, timeoutMs = 4000) {
       req = https.request({
         hostname: 'anything.rip', port: 443, path: '/', method: 'GET',
         headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
           'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
           'Accept-Encoding': 'identity',
         },
@@ -87,7 +87,8 @@ function testProxy(proxyUrl, timeoutMs = 4000) {
   });
 }
 
-async function findWorkingProxies(needed = 3, maxToTest = 200) {
+// ✅ UPGRADED: Fetch 5 candidates to increase odds of finding a "clean" free proxy
+async function findWorkingProxies(needed = 5, maxToTest = 200) {
   console.log('🌐 Fetching live proxy lists...');
   const all = (await fetchProxyList()).slice(0, maxToTest);
   console.log(`⚡ Loaded ${all.length} candidates. Testing real HTTPS tunnels...`);
@@ -136,52 +137,71 @@ async function tryClickTurnstile(page) {
   return false;
 }
 
-async function mintWithProxy(proxyUrl) {
+// ✅ UPGRADED: Added retry logic. If Turnstile gets stuck, it reloads and tries again.
+async function mintWithProxy(proxyUrl, maxAttempts = 2) {
   const safeLog = proxyUrl.replace(/:\/\/[^@]+@/, '://***@');
   console.log(`🔐 Trying proxy in Chrome: ${safeLog}`);
   
-  const browser = await chromium.launch({
-    headless: true,
-    channel: 'chrome',
-    proxy: parseProxyForChrome(proxyUrl),
-    args: [
-      '--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage',
-      '--disable-blink-features=AutomationControlled', '--disable-features=IsolateOrigins,site-per-process'
-    ],
-  });
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (attempt > 1) console.log(`🔄 Retrying proxy (attempt ${attempt})...`);
 
-  const context = await browser.newContext({
-    viewport: { width: 1280, height: 720 },
-    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36'
-  });
-  const page = await context.newPage();
+    const browser = await chromium.launch({
+      headless: true,
+      channel: 'chrome',
+      proxy: parseProxyForChrome(proxyUrl),
+      args: [
+        '--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage',
+        '--disable-blink-features=AutomationControlled', '--disable-features=IsolateOrigins,site-per-process'
+      ],
+    });
 
-  try {
-    await page.goto('https://anything.rip/', { waitUntil: 'domcontentloaded', timeout: 30000 });
-    const input = page.locator('#_08e130, textarea, input[type="url"], input[type="text"]').first();
-    await input.waitFor({ state: 'visible', timeout: 15000 });
-    await input.fill('https://youtu.be/pCa9_1ARPgs');
-    await page.waitForTimeout(1500);
-    await page.locator('button[type="submit"], form button').first().click();
+    const context = await browser.newContext({
+      viewport: { width: 1280, height: 720 },
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+    });
+    const page = await context.newPage();
 
-    for (let i = 0; i < 30; i++) {
-      const cookies = await context.cookies('https://anything.rip');
-      const found = cookies.find((c) => c.name === 'clearance');
-      if (found) return found.value;
-      if (i % 5 === 0) await tryClickTurnstile(page);
+    try {
+      await page.goto('https://anything.rip/', { waitUntil: 'domcontentloaded', timeout: 30000 });
+      
+      const input = page.locator('#_08e130, textarea, input[type="url"], input[type="text"]').first();
+      await input.waitFor({ state: 'visible', timeout: 15000 });
+      
+      // Give Turnstile a moment to initialize before interacting
+      await page.waitForTimeout(2500); 
+      
+      await input.fill('https://youtu.be/pCa9_1ARPgs');
       await page.waitForTimeout(1000);
+      await page.locator('button[type="submit"], form button').first().click();
+
+      for (let i = 0; i < 20; i++) {
+        const cookies = await context.cookies('https://anything.rip');
+        // Check for both 'clearance' and standard 'cf_clearance' just in case
+        const found = cookies.find((c) => c.name === 'clearance' || c.name === 'cf_clearance');
+        if (found) {
+          await browser.close().catch(() => {});
+          return found.value;
+        }
+        
+        // Click the turnstile at strategic intervals
+        if (i === 2 || i === 10) {
+          await tryClickTurnstile(page);
+        }
+        await page.waitForTimeout(1000);
+      }
+      
+      console.log(`⚠️ Attempt ${attempt} failed: No clearance cookie found.`);
+    } catch (err) {
+      console.log(`⚠️ Attempt ${attempt} crashed: ${err.message.slice(0, 100)}`);
+    } finally {
+      await context.close().catch(() => {});
+      await browser.close().catch(() => {});
     }
-    return null;
-  } catch (err) {
-    console.log(`⚠️ Proxy failed in browser (${err.message.slice(0, 80)})`);
-    return null;
-  } finally {
-    await context.close().catch(() => {});
-    await browser.close().catch(() => {});
   }
+  
+  return null;
 }
 
-// ✅ NEW: Pushes to BOTH Render and Cloudflare Worker
 async function pushToServices(clearance, proxyUrl) {
   const payload = JSON.stringify({ clearance, proxyUrl });
   const headers = {
@@ -189,7 +209,6 @@ async function pushToServices(clearance, proxyUrl) {
     'x-admin-secret': ADMIN_SECRET,
   };
 
-  // 1. Push to Render
   try {
     const resRender = await fetch(RENDER_URL, { method: 'POST', headers, body: payload });
     console.log(`🚀 Render response (${resRender.status}):`, await resRender.text());
@@ -197,7 +216,6 @@ async function pushToServices(clearance, proxyUrl) {
     console.error('❌ Failed to push to Render:', err.message);
   }
 
-  // 2. Push to Cloudflare Worker
   if (WORKER_URL) {
     try {
       const resWorker = await fetch(WORKER_URL, { method: 'POST', headers, body: payload });
@@ -205,8 +223,6 @@ async function pushToServices(clearance, proxyUrl) {
     } catch (err) {
       console.error('❌ Failed to push to Cloudflare Worker:', err.message);
     }
-  } else {
-    console.log('⚠️ WORKER_URL not set, skipping Cloudflare update.');
   }
 }
 
@@ -225,7 +241,7 @@ async function run() {
     }
   }
 
-  const candidates = await findWorkingProxies(3, 200);
+  const candidates = await findWorkingProxies(5, 200);
   if (!candidates.length) throw new Error('No working HTTPS proxies found in this run.');
 
   console.log(`🚀 Launching Chrome concurrently on top ${candidates.length} proxies...`);
