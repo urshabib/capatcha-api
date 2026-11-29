@@ -9,19 +9,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-          
       - name: Install Patchright & Dependencies
         run: |
           npm install --no-save patchright https-proxy-agent
           npx patchright install chrome
-          
-      - name: Find proxy, mint cookie & push to Render
+      - name: Find proxy, mint cookie & push to Render + Cloudflare
         env:
           RENDER_URL: ${{ secrets.RENDER_URL }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
           ADMIN_SECRET: ${{ secrets.ADMIN_SECRET }}
-          FALLBACK_PROXY_URL: ${{ secrets.FALLBACK_PROXY_URL }} # Optional: Add a reliable paid/residential proxy here
+          FALLBACK_PROXY_URL: ${{ secrets.FALLBACK_PROXY_URL }}
         run: xvfb-run --auto-servernum --server-args="-screen 0 1280x720x24" node mint-clearance.js
