@@ -4,8 +4,8 @@ const { HttpsProxyAgent } = require('https-proxy-agent');
 
 const RENDER_URL = process.env.RENDER_URL;
 const ADMIN_SECRET = process.env.ADMIN_SECRET;
+const FALLBACK_PROXY_URL = (process.env.PROXY_URL || '').trim();
 
-// Verified fast feeds (Proxifly updates every 5 mins; GetFreeProxy GitHub updates hourly)
 const PROXY_FEEDS = [
     'https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/https/data.txt',
     'https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/http/data.txt',
@@ -21,8 +21,7 @@ async function fetchProxyList() {
             const text = await res.text();
             const lines = text.split(/\r?\n/);
 
-            // Grab up to 300 random entries per feed so huge lists parse instantly
-            const step = Math.max(1, Math.floor(lines.length / 300));
+            const step = Math.max(1, Math.floor(lines.length / 400));
             for (let i = 0; i < lines.length; i += step) {
                 let line = lines[i].trim();
                 if (!line) continue;
@@ -38,8 +37,8 @@ async function fetchProxyList() {
     return [...set].sort(() => Math.random() - 0.5);
 }
 
-// Hard wall-clock timeout so dead proxies can NEVER hang the script
-function testProxy(proxyUrl, timeoutMs = 3000) {
+// Strict HTTPS tunnel test: MUST return HTTP 200 + real anything.rip HTML
+function testProxy(proxyUrl, timeoutMs = 4000) {
     return new Promise((resolve) => {
         const start = Date.now();
         let settled = false;
@@ -62,13 +61,30 @@ function testProxy(proxyUrl, timeoutMs = 3000) {
                 {
                     hostname: 'anything.rip',
                     port: 443,
-                    path: '/favicon.ico',
-                    method: 'HEAD',
+                    path: '/',
+                    method: 'GET',
+                    headers: {
+                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36',
+                        'Accept-Encoding': 'identity',
+                    },
                     agent,
                 },
                 (res) => {
-                    res.resume();
-                    done(res.statusCode < 500 ? { proxyUrl, ms: Date.now() - start } : null);
+                    if (res.statusCode !== 200) {
+                        res.resume();
+                        return done(null);
+                    }
+                    let body = '';
+                    res.setEncoding('utf8');
+                    res.on('data', (chunk) => {
+                        body += chunk;
+                        if (body.includes('Rip Anything From Anywhere') || body.includes('window.TS')) {
+                            done({ proxyUrl, ms: Date.now() - start });
+                        } else if (body.length > 4096) {
+                            done(null);
+                        }
+                    });
+                    res.on('end', () => done(null));
                 }
             );
             req.on('error', () => done(null));
@@ -79,10 +95,10 @@ function testProxy(proxyUrl, timeoutMs = 3000) {
     });
 }
 
-async function findWorkingProxies(needed = 3, maxToTest = 120) {
+async function findWorkingProxies(needed = 3, maxToTest = 240) {
     console.log('🌐 Fetching live proxy lists (Proxifly + GetFreeProxy)...');
     const all = (await fetchProxyList()).slice(0, maxToTest);
-    console.log(`⚡ Loaded ${all.length} candidates. Testing in 3s batches...`);
+    console.log(`⚡ Loaded ${all.length} candidates. Testing real HTTPS tunnels in 4s batches...`);
 
     const working = [];
     const batchSize = 40;
@@ -92,17 +108,25 @@ async function findWorkingProxies(needed = 3, maxToTest = 120) {
         const batch = all.slice(i, i + batchSize);
         console.log(`🔎 Batch ${batchNum} (${batch.length} proxies)...`);
 
-        const results = await Promise.all(batch.map((p) => testProxy(p, 3000)));
+        const results = await Promise.all(batch.map((p) => testProxy(p, 4000)));
         for (const r of results) {
             if (r) {
                 working.push(r);
-                console.log(`  ✅ Alive (${r.ms}ms): ${r.proxyUrl}`);
+                console.log(`  ✅ Verified HTTPS tunnel (${r.ms}ms): ${r.proxyUrl}`);
             }
         }
     }
 
     working.sort((a, b) => a.ms - b.ms);
     return working.slice(0, needed).map((w) => w.proxyUrl);
+}
+
+function parseProxyForChrome(proxyUrl) {
+    const u = new URL(proxyUrl);
+    const cfg = { server: `${u.protocol}//${u.hostname}:${u.port}` };
+    if (u.username) cfg.username = decodeURIComponent(u.username);
+    if (u.password) cfg.password = decodeURIComponent(u.password);
+    return cfg;
 }
 
 async function tryClickTurnstile(page) {
@@ -122,11 +146,12 @@ async function tryClickTurnstile(page) {
 }
 
 async function mintWithProxy(proxyUrl) {
-    console.log(`🔐 Trying proxy in Chrome: ${proxyUrl}`);
+    const safeLog = proxyUrl.replace(/:\/\/[^@]+@/, '://***@');
+    console.log(`🔐 Trying proxy in Chrome: ${safeLog}`);
     const context = await chromium.launchPersistentContext(`/tmp/profile-${Date.now()}`, {
         headless: false,
         channel: 'chrome',
-        proxy: { server: proxyUrl },
+        proxy: parseProxyForChrome(proxyUrl),
         viewport: { width: 1280, height: 720 },
         args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'],
     });
@@ -161,15 +186,20 @@ async function run() {
         throw new Error('Missing RENDER_URL or ADMIN_SECRET env vars');
     }
 
-    const workingProxies = await findWorkingProxies(3, 120);
-    if (!workingProxies.length) {
-        throw new Error('No working free HTTPS proxies found in this run.');
+    const candidates = await findWorkingProxies(3, 240);
+    if (FALLBACK_PROXY_URL) {
+        candidates.push(FALLBACK_PROXY_URL);
     }
 
-    for (const proxyUrl of workingProxies) {
+    if (!candidates.length) {
+        throw new Error('No working HTTPS proxies found in this run.');
+    }
+
+    for (const proxyUrl of candidates) {
         const clearance = await mintWithProxy(proxyUrl);
         if (clearance) {
-            console.log(`🍪 Got clearance cookie via ${proxyUrl}! Pushing both to Render...`);
+            const safeLog = proxyUrl.replace(/:\/\/[^@]+@/, '://***@');
+            console.log(`🍪 Got clearance cookie via ${safeLog}! Pushing both to Render...`);
             const res = await fetch(RENDER_URL, {
                 method: 'POST',
                 headers: {
@@ -185,7 +215,7 @@ async function run() {
         }
     }
 
-    throw new Error('All tested free proxies failed Turnstile.');
+    throw new Error('All tested proxies failed Turnstile.');
 }
 
 run().catch((err) => {
