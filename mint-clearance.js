@@ -2,6 +2,7 @@ const { chromium } = require('patchright');
 const https = require('https');
 const { HttpsProxyAgent } = require('https-proxy-agent');
 
+// Prevent flaky proxy socket errors from crashing the run
 process.on('uncaughtException', (err) => {
   if (err && ['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'ECONNREFUSED', 'ERR_TLS_CERT_ALTNAME_INVALID'].includes(err.code)) return;
   if (err && /socket|tls|connect|proxy|hang up/i.test(err.message || '')) return;
@@ -10,7 +11,6 @@ process.on('uncaughtException', (err) => {
 process.on('unhandledRejection', () => {});
 
 const RENDER_URL = process.env.RENDER_URL;
-const WORKER_URL = process.env.WORKER_URL;
 const ADMIN_SECRET = process.env.ADMIN_SECRET;
 const FALLBACK_PROXY_URL = (process.env.FALLBACK_PROXY_URL || process.env.PROXY_URL || '').trim();
 
@@ -30,14 +30,19 @@ async function fetchProxyList() {
       if (!res.ok) continue;
       const text = await res.text();
       const lines = text.split(/\r?\n/);
+      // Sample the list to avoid processing tens of thousands of lines
       const step = Math.max(1, Math.floor(lines.length / 200)); 
       for (let i = 0; i < lines.length; i += step) {
         let line = lines[i].trim();
         if (!line) continue;
         line = line.replace(/^https?:\/\//i, '');
-        if (/^\d+\.\d+\.\d+\.\d+:\d+$/.test(line)) set.add(`http://${line}`);
+        if (/^\d+\.\d+\.\d+\.\d+:\d+$/.test(line)) {
+          set.add(`http://${line}`);
+        }
       }
-    } catch (err) {}
+    } catch (err) {
+      // Silent fail for individual feeds
+    }
   }
   return [...set].sort(() => Math.random() - 0.5);
 }
@@ -59,15 +64,21 @@ function testProxy(proxyUrl, timeoutMs = 4000) {
     let req;
     try {
       req = https.request({
-        hostname: 'anything.rip', port: 443, path: '/', method: 'GET',
+        hostname: 'anything.rip',
+        port: 443,
+        path: '/',
+        method: 'GET',
         headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36',
           'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
           'Accept-Encoding': 'identity',
         },
         agent,
       }, (res) => {
-        if (res.statusCode !== 200) { res.resume(); return done(null); }
+        if (res.statusCode !== 200) {
+          res.resume();
+          return done(null);
+        }
         let body = '';
         res.setEncoding('utf8');
         res.on('data', (chunk) => {
@@ -83,12 +94,13 @@ function testProxy(proxyUrl, timeoutMs = 4000) {
       });
       req.on('error', () => done(null));
       req.end();
-    } catch { done(null); }
+    } catch {
+      done(null);
+    }
   });
 }
 
-// ✅ UPGRADED: Fetch 5 candidates to increase odds of finding a "clean" free proxy
-async function findWorkingProxies(needed = 5, maxToTest = 200) {
+async function findWorkingProxies(needed = 3, maxToTest = 200) {
   console.log('🌐 Fetching live proxy lists...');
   const all = (await fetchProxyList()).slice(0, maxToTest);
   console.log(`⚡ Loaded ${all.length} candidates. Testing real HTTPS tunnels...`);
@@ -137,113 +149,88 @@ async function tryClickTurnstile(page) {
   return false;
 }
 
-// ✅ UPGRADED: Added retry logic. If Turnstile gets stuck, it reloads and tries again.
-async function mintWithProxy(proxyUrl, maxAttempts = 2) {
+async function mintWithProxy(proxyUrl) {
   const safeLog = proxyUrl.replace(/:\/\/[^@]+@/, '://***@');
   console.log(`🔐 Trying proxy in Chrome: ${safeLog}`);
   
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    if (attempt > 1) console.log(`🔄 Retrying proxy (attempt ${attempt})...`);
+  const context = await chromium.launchPersistentContext(`/tmp/profile-${Date.now()}`, {
+    headless: false, // Keep false for xvfb-run
+    channel: 'chrome',
+    proxy: parseProxyForChrome(proxyUrl),
+    viewport: { width: 1280, height: 720 },
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-blink-features=AutomationControlled',
+      '--disable-features=IsolateOrigins,site-per-process'
+    ],
+  });
 
-    const browser = await chromium.launch({
-      headless: true,
-      channel: 'chrome',
-      proxy: parseProxyForChrome(proxyUrl),
-      args: [
-        '--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage',
-        '--disable-blink-features=AutomationControlled', '--disable-features=IsolateOrigins,site-per-process'
-      ],
-    });
+  const page = await context.newPage();
+  try {
+    await page.goto('https://anything.rip/', { waitUntil: 'domcontentloaded', timeout: 30000 });
+    const input = page.locator('#_08e130, textarea, input[type="url"], input[type="text"]').first();
+    await input.waitFor({ state: 'visible', timeout: 10000 });
+    await input.fill('https://youtu.be/pCa9_1ARPgs');
+    await page.waitForTimeout(1500);
+    await page.locator('button[type="submit"], form button').first().click();
 
-    const context = await browser.newContext({
-      viewport: { width: 1280, height: 720 },
-      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
-    });
-    const page = await context.newPage();
-
-    try {
-      await page.goto('https://anything.rip/', { waitUntil: 'domcontentloaded', timeout: 30000 });
-      
-      const input = page.locator('#_08e130, textarea, input[type="url"], input[type="text"]').first();
-      await input.waitFor({ state: 'visible', timeout: 15000 });
-      
-      // Give Turnstile a moment to initialize before interacting
-      await page.waitForTimeout(2500); 
-      
-      await input.fill('https://youtu.be/pCa9_1ARPgs');
+    for (let i = 0; i < 25; i++) { // Reduced from 35 to 25 seconds max wait
+      const cookies = await context.cookies('https://anything.rip');
+      const found = cookies.find((c) => c.name === 'clearance');
+      if (found) return found.value;
+      if (i % 5 === 0) await tryClickTurnstile(page);
       await page.waitForTimeout(1000);
-      await page.locator('button[type="submit"], form button').first().click();
-
-      for (let i = 0; i < 20; i++) {
-        const cookies = await context.cookies('https://anything.rip');
-        // Check for both 'clearance' and standard 'cf_clearance' just in case
-        const found = cookies.find((c) => c.name === 'clearance' || c.name === 'cf_clearance');
-        if (found) {
-          await browser.close().catch(() => {});
-          return found.value;
-        }
-        
-        // Click the turnstile at strategic intervals
-        if (i === 2 || i === 10) {
-          await tryClickTurnstile(page);
-        }
-        await page.waitForTimeout(1000);
-      }
-      
-      console.log(`⚠️ Attempt ${attempt} failed: No clearance cookie found.`);
-    } catch (err) {
-      console.log(`⚠️ Attempt ${attempt} crashed: ${err.message.slice(0, 100)}`);
-    } finally {
-      await context.close().catch(() => {});
-      await browser.close().catch(() => {});
     }
+    return null;
+  } catch (err) {
+    console.log(`⚠️ Proxy failed in browser (${err.message.slice(0, 80)})`);
+    return null;
+  } finally {
+    await context.close().catch(() => {});
   }
-  
-  return null;
 }
 
-async function pushToServices(clearance, proxyUrl) {
-  const payload = JSON.stringify({ clearance, proxyUrl });
-  const headers = {
-    'Content-Type': 'application/json',
-    'x-admin-secret': ADMIN_SECRET,
-  };
-
-  try {
-    const resRender = await fetch(RENDER_URL, { method: 'POST', headers, body: payload });
-    console.log(`🚀 Render response (${resRender.status}):`, await resRender.text());
-  } catch (err) {
-    console.error('❌ Failed to push to Render:', err.message);
-  }
-
-  if (WORKER_URL) {
-    try {
-      const resWorker = await fetch(WORKER_URL, { method: 'POST', headers, body: payload });
-      console.log(`☁️ Worker response (${resWorker.status}):`, await resWorker.text());
-    } catch (err) {
-      console.error('❌ Failed to push to Cloudflare Worker:', err.message);
-    }
-  }
+async function pushToRender(clearance, proxyUrl) {
+  const res = await fetch(RENDER_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-admin-secret': ADMIN_SECRET,
+    },
+    body: JSON.stringify({ clearance, proxyUrl }),
+  });
+  const text = await res.text();
+  console.log(`🚀 Render response (${res.status}):`, text);
+  if (!res.ok) throw new Error(`Render rejected update: HTTP ${res.status}`);
 }
 
 async function run() {
-  if (!RENDER_URL || !ADMIN_SECRET) throw new Error('Missing RENDER_URL or ADMIN_SECRET env vars');
+  if (!RENDER_URL || !ADMIN_SECRET) {
+    throw new Error('Missing RENDER_URL or ADMIN_SECRET env vars');
+  }
 
+  // 1. Try fallback proxy FIRST (Fastest & most reliable)
   if (FALLBACK_PROXY_URL) {
     console.log('🌟 Testing fallback proxy first...');
     const clearance = await mintWithProxy(FALLBACK_PROXY_URL);
     if (clearance) {
-      console.log('🍪 Got clearance via fallback proxy! Pushing to services...');
-      await pushToServices(clearance, FALLBACK_PROXY_URL);
+      console.log('🍪 Got clearance via fallback proxy! Pushing to Render...');
+      await pushToRender(clearance, FALLBACK_PROXY_URL);
       process.exit(0);
     } else {
       console.log('⚠️ Fallback proxy failed. Trying free proxies...');
     }
   }
 
-  const candidates = await findWorkingProxies(5, 200);
-  if (!candidates.length) throw new Error('No working HTTPS proxies found in this run.');
+  // 2. Try free proxies (Optimized: only find 3, test 200 max)
+  const candidates = await findWorkingProxies(3, 200);
+  if (!candidates.length) {
+    throw new Error('No working HTTPS proxies found in this run.');
+  }
 
+  // 3. Test top candidates CONCURRENTLY in Chrome (Massive time saver)
   console.log(`🚀 Launching Chrome concurrently on top ${candidates.length} proxies...`);
   const results = await Promise.all(candidates.map(async (proxyUrl) => {
     const clearance = await mintWithProxy(proxyUrl);
@@ -252,8 +239,8 @@ async function run() {
 
   const winner = results.find(r => r !== null);
   if (winner) {
-    console.log(`🍪 Got clearance cookie via ${winner.proxyUrl}! Pushing to services...`);
-    await pushToServices(winner.clearance, winner.proxyUrl);
+    console.log(`🍪 Got clearance cookie via ${winner.proxyUrl}! Pushing to Render...`);
+    await pushToRender(winner.clearance, winner.proxyUrl);
     process.exit(0);
   }
 
