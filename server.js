@@ -6,7 +6,6 @@ const { HttpsProxyAgent } = require('https-proxy-agent');
 const app = express();
 app.use(express.json());
 
-// Allow calls from Mouziketna frontend or backend
 app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -21,12 +20,10 @@ const BASE_URL = 'https://anything.rip';
 const ADMIN_SECRET = process.env.ADMIN_SECRET || '';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36';
 
-// In-memory clearance cookie + paired proxy (updatable live via POST /admin/clearance)
 let clearanceCookie = (process.env.ANYTHINGRIP_CLEARANCE || '').trim();
 let activeProxyUrl = (process.env.PROXY_URL || '').trim();
 let clearanceUpdatedAt = clearanceCookie ? new Date().toISOString() : null;
 
-// Cache resolved jobs for 10 minutes
 const jobCache = new Map();
 const CACHE_TTL_MS = 10 * 60 * 1000;
 
@@ -48,6 +45,20 @@ function getBaseHeaders(extra = {}) {
 function requestJson(url, method = 'GET', extraHeaders = {}) {
     return new Promise((resolve, reject) => {
         const parsed = new URL(url);
+        let settled = false;
+        const done = (err, val) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (err) reject(err);
+            else resolve(val);
+        };
+
+        const timer = setTimeout(() => {
+            try { req.destroy(); } catch {}
+            done(new Error('Request timed out'));
+        }, 15000);
+
         const req = https.request(
             {
                 hostname: parsed.hostname,
@@ -56,25 +67,23 @@ function requestJson(url, method = 'GET', extraHeaders = {}) {
                 method,
                 headers: getBaseHeaders(extraHeaders),
                 agent: getAgent(),
-                timeout: 20000,
             },
             (res) => {
                 let body = '';
                 res.on('data', (chunk) => (body += chunk));
                 res.on('end', () => {
                     if (res.statusCode < 200 || res.statusCode >= 300) {
-                        return reject(new Error(`HTTP ${res.statusCode}: ${body.slice(0, 200)}`));
+                        return done(new Error(`HTTP ${res.statusCode}: ${body.slice(0, 200)}`));
                     }
                     try {
-                        resolve(JSON.parse(body));
+                        done(null, JSON.parse(body));
                     } catch {
-                        reject(new Error(`Invalid JSON: ${body.slice(0, 200)}`));
+                        done(new Error(`Invalid JSON: ${body.slice(0, 200)}`));
                     }
                 });
             }
         );
-        req.on('timeout', () => req.destroy(new Error('Request timed out')));
-        req.on('error', reject);
+        req.on('error', (err) => done(err));
         req.end();
     });
 }
@@ -86,10 +95,13 @@ function openRipSSE(youtubeUrl) {
         const finish = (err, data) => {
             if (settled) return;
             settled = true;
-            req.destroy();
+            clearTimeout(timer);
+            try { req.destroy(); } catch {}
             if (err) reject(err);
             else resolve(data);
         };
+
+        const timer = setTimeout(() => finish(new Error('SSE /rip timed out')), 20000);
 
         const req = https.request(
             {
@@ -99,7 +111,6 @@ function openRipSSE(youtubeUrl) {
                 method: 'GET',
                 headers: getBaseHeaders({ Accept: 'text/event-stream' }),
                 agent: getAgent(),
-                timeout: 25000,
             },
             (res) => {
                 if (res.statusCode !== 200) {
@@ -141,7 +152,6 @@ function openRipSSE(youtubeUrl) {
             }
         );
 
-        req.on('timeout', () => finish(new Error('SSE /rip timed out')));
         req.on('error', (err) => finish(err));
         req.end();
     });
@@ -218,7 +228,8 @@ async function resolveAudio(youtubeUrl) {
     return entry;
 }
 
-function pipeAudioStream(targetUrl, clientReq, clientRes, redirectsLeft = 3) {
+// Streams DIRECTLY from Render first (fast + 0 proxy bandwidth); falls back to proxy only on 401/403
+function pipeAudioStream(targetUrl, clientReq, clientRes, redirectsLeft = 3, useProxy = false) {
     const parsed = new URL(targetUrl);
     const lib = parsed.protocol === 'https:' ? https : http;
 
@@ -234,14 +245,20 @@ function pipeAudioStream(targetUrl, clientReq, clientRes, redirectsLeft = 3) {
             path: parsed.pathname + parsed.search,
             method: 'GET',
             headers,
-            agent: parsed.protocol === 'https:' ? getAgent() : undefined,
-            timeout: 30000,
+            agent: useProxy && parsed.protocol === 'https:' ? getAgent() : undefined,
+            timeout: 25000,
         },
         (upstreamRes) => {
             if ([301, 302, 307, 308].includes(upstreamRes.statusCode) && upstreamRes.headers.location && redirectsLeft > 0) {
                 upstreamRes.resume();
                 const nextUrl = new URL(upstreamRes.headers.location, targetUrl).toString();
-                return pipeAudioStream(nextUrl, clientReq, clientRes, redirectsLeft - 1);
+                return pipeAudioStream(nextUrl, clientReq, clientRes, redirectsLeft - 1, useProxy);
+            }
+
+            if ((upstreamRes.statusCode === 401 || upstreamRes.statusCode === 403) && !useProxy && activeProxyUrl) {
+                upstreamRes.resume();
+                console.log('[Stream] Direct stream got', upstreamRes.statusCode, '— retrying via proxy');
+                return pipeAudioStream(targetUrl, clientReq, clientRes, redirectsLeft, true);
             }
 
             const passthrough = ['content-type', 'content-length', 'content-range', 'accept-ranges', 'content-disposition'];
