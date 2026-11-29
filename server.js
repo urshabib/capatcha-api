@@ -19,11 +19,11 @@ app.use((req, res, next) => {
 const PORT = process.env.PORT || 8000;
 const BASE_URL = 'https://anything.rip';
 const ADMIN_SECRET = process.env.ADMIN_SECRET || '';
-const PROXY_URL = process.env.PROXY_URL || '';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36';
 
-// In-memory clearance cookie (initialized from env, updatable live via POST /admin/clearance)
+// In-memory clearance cookie + paired proxy (updatable live via POST /admin/clearance)
 let clearanceCookie = (process.env.ANYTHINGRIP_CLEARANCE || '').trim();
+let activeProxyUrl = (process.env.PROXY_URL || '').trim();
 let clearanceUpdatedAt = clearanceCookie ? new Date().toISOString() : null;
 
 // Cache resolved jobs for 10 minutes
@@ -31,7 +31,7 @@ const jobCache = new Map();
 const CACHE_TTL_MS = 10 * 60 * 1000;
 
 function getAgent() {
-    return PROXY_URL ? new HttpsProxyAgent(PROXY_URL) : undefined;
+    return activeProxyUrl ? new HttpsProxyAgent(activeProxyUrl) : undefined;
 }
 
 function getBaseHeaders(extra = {}) {
@@ -276,7 +276,7 @@ app.get('/health', (_req, res) => {
         ok: true,
         hasClearance: Boolean(clearanceCookie),
         clearanceUpdatedAt,
-        usingProxy: Boolean(PROXY_URL),
+        usingProxy: Boolean(activeProxyUrl),
         cachedJobs: jobCache.size,
     });
 });
@@ -285,15 +285,18 @@ app.post('/admin/clearance', (req, res) => {
     if (ADMIN_SECRET && req.headers['x-admin-secret'] !== ADMIN_SECRET) {
         return res.status(401).json({ ok: false, error: 'Unauthorized' });
     }
-    const { clearance } = req.body || {};
+    const { clearance, proxyUrl } = req.body || {};
     if (!clearance || typeof clearance !== 'string') {
         return res.status(400).json({ ok: false, error: 'Missing clearance string' });
     }
     clearanceCookie = clearance.trim();
+    if (proxyUrl && typeof proxyUrl === 'string') {
+        activeProxyUrl = proxyUrl.trim();
+    }
     clearanceUpdatedAt = new Date().toISOString();
     jobCache.clear();
-    console.log(`[Admin] Updated clearance cookie at ${clearanceUpdatedAt}`);
-    res.json({ ok: true, clearanceUpdatedAt });
+    console.log(`[Admin] Updated clearance + proxy at ${clearanceUpdatedAt}`);
+    res.json({ ok: true, clearanceUpdatedAt, usingProxy: Boolean(activeProxyUrl) });
 });
 
 app.get('/resolve', async (req, res) => {
@@ -321,7 +324,6 @@ app.get('/resolve', async (req, res) => {
     }
 });
 
-// Direct audio stream by jobId (used after /resolve)
 app.get('/stream/:jobId', (req, res) => {
     const { jobId } = req.params;
     if (!/^[a-f0-9]+$/i.test(jobId)) {
@@ -330,7 +332,6 @@ app.get('/stream/:jobId', (req, res) => {
     pipeAudioStream(`${BASE_URL}/dl/${jobId}`, req, res);
 });
 
-// One-shot resolve + stream (can be put directly into <audio src="...">)
 app.get('/stream', async (req, res) => {
     const url = req.query.url;
     if (!url) return res.status(400).json({ ok: false, error: 'Missing ?url= parameter' });

@@ -2,8 +2,8 @@ name: Refresh anything.rip Clearance Cookie
 
 on:
   schedule:
-    - cron: '0 */12 * * *' # Runs automatically every 12 hours
-  workflow_dispatch:       # Lets you trigger it manually with 1 click
+    - cron: '0 * * * *' # Runs every hour to keep a live free proxy + clearance paired
+  workflow_dispatch:
 
 jobs:
   refresh:
@@ -15,14 +15,13 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Install Patchright & Chrome
+      - name: Install Patchright, Proxy Agent & Chrome
         run: |
-          npm install --no-save patchright
+          npm install --no-save patchright https-proxy-agent
           npx patchright install chrome
 
-      - name: Mint cookie & push to Render
+      - name: Find free proxy, mint cookie & push to Render
         env:
           RENDER_URL: ${{ secrets.RENDER_URL }}
           ADMIN_SECRET: ${{ secrets.ADMIN_SECRET }}
-          PROXY_URL: ${{ secrets.PROXY_URL }}
         run: xvfb-run --auto-servernum --server-args="-screen 0 1280x720x24" node mint-clearance.js
