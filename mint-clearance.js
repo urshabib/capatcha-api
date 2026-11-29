@@ -2,6 +2,18 @@ const { chromium } = require('patchright');
 const https = require('https');
 const { HttpsProxyAgent } = require('https-proxy-agent');
 
+// Never let a flaky free proxy's stray socket error crash the whole run
+process.on('uncaughtException', (err) => {
+    if (err && ['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'ECONNREFUSED', 'ERR_TLS_CERT_ALTNAME_INVALID'].includes(err.code)) {
+        return;
+    }
+    if (err && /socket|tls|connect|proxy|hang up/i.test(err.message || '')) {
+        return;
+    }
+    console.error('⚠️ Uncaught error:', err.message);
+});
+process.on('unhandledRejection', () => {});
+
 const RENDER_URL = process.env.RENDER_URL;
 const ADMIN_SECRET = process.env.ADMIN_SECRET;
 const FALLBACK_PROXY_URL = (process.env.PROXY_URL || '').trim();
@@ -25,9 +37,10 @@ async function fetchProxyList() {
             for (let i = 0; i < lines.length; i += step) {
                 let line = lines[i].trim();
                 if (!line) continue;
-                if (/^\d+\.\d+\.\d+\.\d+:\d+$/.test(line)) line = `http://${line}`;
-                if (/^https?:\/\/[^/\s]+:\d+$/i.test(line)) {
-                    set.add(line);
+                // Strip any https:// or http:// and normalize to http://ip:port for CONNECT tunneling
+                line = line.replace(/^https?:\/\//i, '');
+                if (/^\d+\.\d+\.\d+\.\d+:\d+$/.test(line)) {
+                    set.add(`http://${line}`);
                 }
             }
         } catch (err) {
@@ -85,6 +98,7 @@ function testProxy(proxyUrl, timeoutMs = 4000) {
                         }
                     });
                     res.on('end', () => done(null));
+                    res.on('error', () => done(null));
                 }
             );
             req.on('error', () => done(null));
