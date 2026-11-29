@@ -1,0 +1,28 @@
+name: Refresh anything.rip Clearance Cookie
+
+on:
+  schedule:
+    - cron: '0 */12 * * *' # Runs automatically every 12 hours
+  workflow_dispatch:       # Lets you trigger it manually with 1 click
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Patchright & Chrome
+        run: |
+          npm install --no-save patchright
+          npx patchright install chrome
+
+      - name: Mint cookie & push to Render
+        env:
+          RENDER_URL: ${{ secrets.RENDER_URL }}
+          ADMIN_SECRET: ${{ secrets.ADMIN_SECRET }}
+          PROXY_URL: ${{ secrets.PROXY_URL }}
+        run: xvfb-run --auto-servernum --server-args="-screen 0 1280x720x24" node mint-clearance.js
