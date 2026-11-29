@@ -2,10 +2,10 @@ const { chromium } = require('patchright');
 const https = require('https');
 const { HttpsProxyAgent } = require('https-proxy-agent');
 
-// Prevent flaky proxy socket errors from crashing the run
 process.on('uncaughtException', (err) => {
-  if (err && ['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'ECONNREFUSED', 'ERR_TLS_CERT_ALTNAME_INVALID'].includes(err.code)) return;
-  if (err && /socket|tls|connect|proxy|hang up/i.test(err.message || '')) return;
+  const ignorable = ['ECONNRESET','EPIPE','ETIMEDOUT','ECONNREFUSED','ERR_TLS_CERT_ALTNAME_INVALID','EAI_AGAIN','ENOTFOUND','EHOSTUNREACH','ENETUNREACH'];
+  if (err && ignorable.includes(err.code)) return;
+  if (err && /socket|tls|connect|proxy|hang up|target closed|browser has been closed/i.test(err.message || '')) return;
   console.error('⚠️ Uncaught error:', err.message);
 });
 process.on('unhandledRejection', () => {});
@@ -20,7 +20,9 @@ const PROXY_FEEDS = [
   'https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/http/data.txt',
   'https://raw.githubusercontent.com/wiki/gfpcom/free-proxy-list/lists/https.txt',
   'https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt',
-  'https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/https.txt'
+  'https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/https.txt',
+  'https://raw.githubusercontent.com/jetkai/proxy-list/main/online-proxies/txt/proxies-https.txt',
+  'https://raw.githubusercontent.com/jetkai/proxy-list/main/online-proxies/txt/proxies-http.txt',
 ];
 
 async function fetchProxyList() {
@@ -30,54 +32,41 @@ async function fetchProxyList() {
       const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
       if (!res.ok) continue;
       const text = await res.text();
-      const lines = text.split(/\r?\n/);
-      for (let i = 0; i < lines.length; i++) {
-        let line = lines[i].trim();
-        if (!line) continue;
-        line = line.replace(/^https?:\/\//i, '');
-        if (/^\d+\.\d+\.\d+\.\d+:\d+$/.test(line)) {
-          set.add(`http://${line}`);
-        }
+      for (let line of text.split(/\r?\n/)) {
+        line = line.trim().replace(/^https?:\/\//i, '');
+        if (/^\d+\.\d+\.\d+\.\d+:\d+$/.test(line)) set.add(`http://${line}`);
       }
-    } catch (err) {
-      // Silent fail for individual feeds
-    }
+    } catch (err) {}
   }
   return [...set].sort(() => Math.random() - 0.5);
 }
 
-function testProxy(proxyUrl, timeoutMs = 6000) {
+// HTTP probe — safe to run concurrently (does NOT launch a browser)
+function testProxy(proxyUrl, timeoutMs = 5000) {
   return new Promise((resolve) => {
     const start = Date.now();
-    let settled = false;
-    const agent = new HttpsProxyAgent(proxyUrl);
+    let settled = false, agent, req;
     const done = (result) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      try { req.destroy(); } catch {}
-      try { agent.destroy(); } catch {}
+      try { req && req.destroy(); } catch {}
+      try { agent && agent.destroy(); } catch {}
       resolve(result);
     };
     const timer = setTimeout(() => done(null), timeoutMs);
-    let req;
     try {
+      agent = new HttpsProxyAgent(proxyUrl);
       req = https.request({
-        hostname: 'anything.rip',
-        port: 443,
-        path: '/',
-        method: 'GET',
+        hostname: 'anything.rip', port: 443, path: '/', method: 'GET',
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36',
-          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
           'Accept-Encoding': 'identity',
         },
         agent,
       }, (res) => {
-        if (res.statusCode !== 200) {
-          res.resume();
-          return done(null);
-        }
+        if (res.statusCode !== 200) { res.resume(); return done(null); }
         let body = '';
         res.setEncoding('utf8');
         res.on('data', (chunk) => {
@@ -93,24 +82,23 @@ function testProxy(proxyUrl, timeoutMs = 6000) {
       });
       req.on('error', () => done(null));
       req.end();
-    } catch {
-      done(null);
-    }
+    } catch { done(null); }
   });
 }
 
-async function findWorkingProxies(needed = 15, maxToTest = 800) {
+// Scan a LARGE pool, keep the fastest verified proxies
+async function findWorkingProxies(needed = 30, maxToTest = 2000) {
   console.log('🌐 Fetching live proxy lists...');
   const all = (await fetchProxyList()).slice(0, maxToTest);
   console.log(`⚡ Loaded ${all.length} candidates. Testing real HTTPS tunnels...`);
-  
+
   const working = [];
-  const batchSize = 50;
+  const batchSize = 100;
   for (let i = 0; i < all.length && working.length < needed; i += batchSize) {
-    const batchNum = Math.floor(i / batchSize) + 1;
     const batch = all.slice(i, i + batchSize);
-    console.log(`🔎 Batch ${batchNum} (${batch.length} proxies)...`);
-    const results = await Promise.all(batch.map((p) => testProxy(p, 6000)));
+    const batchNum = Math.floor(i / batchSize) + 1;
+    console.log(`🔎 Batch ${batchNum} (${batch.length} proxies) — ${working.length} verified so far...`);
+    const results = await Promise.all(batch.map((p) => testProxy(p, 5000)));
     for (const r of results) {
       if (r) {
         working.push(r);
@@ -119,6 +107,7 @@ async function findWorkingProxies(needed = 15, maxToTest = 800) {
     }
   }
   working.sort((a, b) => a.ms - b.ms);
+  console.log(`📊 Total verified: ${working.length}. Will try them ONE BY ONE in Chrome.`);
   return working.slice(0, needed).map((w) => w.proxyUrl);
 }
 
@@ -149,125 +138,113 @@ async function tryClickTurnstile(page) {
   return false;
 }
 
-async function mintWithProxy(proxyUrl) {
+// ✅ FIXED: launch() + newContext() (isolated, no clash) + retry + both cookie names
+async function mintWithProxy(proxyUrl, maxAttempts = 2) {
   const safeLog = proxyUrl.replace(/:\/\/[^@]+@/, '://***@');
-  console.log(`🔐 Trying proxy in Chrome: ${safeLog}`);
-  
-  // ✅ FIXED: Using chromium.launch() instead of launchPersistentContext.
-  // This creates an isolated in-memory session and completely prevents the 
-  // "Opening in existing browser session" profile lock crash.
-  const browser = await chromium.launch({
-    headless: false, // Keep false for xvfb-run
-    channel: 'chrome',
-    proxy: parseProxyForChrome(proxyUrl),
-    args: [
-      '--no-sandbox',
-      '--disable-setuid-sandbox',
-      '--disable-dev-shm-usage',
-      '--disable-blink-features=AutomationControlled',
-      '--disable-features=IsolateOrigins,site-per-process'
-    ],
-  });
 
-  const context = await browser.newContext({
-    viewport: { width: 1280, height: 720 },
-    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36'
-  });
-  const page = await context.newPage();
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    console.log(`🔐 Chrome attempt ${attempt}/${maxAttempts} via: ${safeLog}`);
+    let browser, context;
+    try {
+      browser = await chromium.launch({
+        headless: false, // proven to pass Turnstile under xvfb-run
+        channel: 'chrome',
+        proxy: parseProxyForChrome(proxyUrl),
+        args: [
+          '--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage',
+          '--disable-gpu', '--disable-blink-features=AutomationControlled',
+          '--disable-features=IsolateOrigins,site-per-process',
+        ],
+      });
 
-  try {
-    await page.goto('https://anything.rip/', { waitUntil: 'domcontentloaded', timeout: 45000 });
-    const input = page.locator('#_08e130, textarea, input[type="url"], input[type="text"]').first();
-    await input.waitFor({ state: 'visible', timeout: 15000 });
-    await input.fill('https://youtu.be/pCa9_1ARPgs');
-    await page.waitForTimeout(2000);
-    await page.locator('button[type="submit"], form button').first().click();
+      context = await browser.newContext({
+        viewport: { width: 1280, height: 720 },
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36',
+      });
+      const page = await context.newPage();
 
-    for (let i = 0; i < 35; i++) {
-      const cookies = await context.cookies('https://anything.rip');
-      const found = cookies.find((c) => c.name === 'clearance' || c.name === 'cf_clearance');
-      if (found) {
-        await context.close().catch(() => {});
-        await browser.close().catch(() => {});
-        return found.value;
+      await page.goto('https://anything.rip/', { waitUntil: 'domcontentloaded', timeout: 45000 });
+      const input = page.locator('#_08e130, textarea, input[type="url"], input[type="text"]').first();
+      await input.waitFor({ state: 'visible', timeout: 15000 });
+      await page.waitForTimeout(2000); // let Turnstile fully render
+      await input.fill('https://youtu.be/pCa9_1ARPgs');
+      await page.waitForTimeout(1500);
+      await page.locator('button[type="submit"], form button').first().click();
+
+      for (let i = 0; i < 35; i++) {
+        const cookies = await context.cookies('https://anything.rip');
+        const found = cookies.find((c) => (c.name === 'clearance' || c.name === 'cf_clearance') && c.value);
+        if (found) {
+          await context.close().catch(() => {});
+          await browser.close().catch(() => {});
+          return found.value;
+        }
+        if (i % 5 === 0) await tryClickTurnstile(page);
+        await page.waitForTimeout(1000);
       }
-      if (i % 5 === 0) await tryClickTurnstile(page);
-      await page.waitForTimeout(1000);
+      console.log(`⚠️ Attempt ${attempt}: no clearance cookie after 35s.`);
+    } catch (err) {
+      console.log(`⚠️ Attempt ${attempt} crashed: ${(err.message || '').slice(0, 110)}`);
+    } finally {
+      try { if (context) await context.close(); } catch {}
+      try { if (browser) await browser.close(); } catch {}
     }
-    return null;
-  } catch (err) {
-    console.log(`⚠️ Proxy failed in browser (${err.message.slice(0, 100)})`);
-    return null;
-  } finally {
-    await context.close().catch(() => {});
-    await browser.close().catch(() => {});
   }
+  return null;
 }
 
 async function pushToServices(clearance, proxyUrl) {
   const payload = JSON.stringify({ clearance, proxyUrl });
-  const headers = {
-    'Content-Type': 'application/json',
-    'x-admin-secret': ADMIN_SECRET,
-  };
+  const headers = { 'Content-Type': 'application/json', 'x-admin-secret': ADMIN_SECRET };
 
   if (RENDER_URL) {
     try {
-      const resRender = await fetch(RENDER_URL, { method: 'POST', headers, body: payload });
-      console.log(`🚀 Render response (${resRender.status}):`, await resRender.text());
-    } catch (err) {
-      console.error('❌ Failed to push to Render:', err.message);
-    }
+      const res = await fetch(RENDER_URL, { method: 'POST', headers, body: payload });
+      console.log(`🚀 Render response (${res.status}):`, await res.text());
+    } catch (err) { console.error('❌ Render push failed:', err.message); }
   }
-
   if (WORKER_URL) {
     try {
-      const resWorker = await fetch(WORKER_URL, { method: 'POST', headers, body: payload });
-      console.log(`☁️ Worker response (${resWorker.status}):`, await resWorker.text());
-    } catch (err) {
-      console.error('❌ Failed to push to Cloudflare Worker:', err.message);
-    }
+      const res = await fetch(WORKER_URL, { method: 'POST', headers, body: payload });
+      console.log(`☁️ Worker response (${res.status}):`, await res.text());
+    } catch (err) { console.error('❌ Worker push failed:', err.message); }
+  } else {
+    console.log('⚠️ WORKER_URL not set — skipping Cloudflare push.');
   }
 }
 
 async function run() {
-  if (!RENDER_URL && !WORKER_URL) {
-    throw new Error('Missing both RENDER_URL and WORKER_URL env vars');
-  }
-  if (!ADMIN_SECRET) {
-    throw new Error('Missing ADMIN_SECRET env var');
-  }
+  if (!RENDER_URL || !ADMIN_SECRET) throw new Error('Missing RENDER_URL or ADMIN_SECRET env vars');
 
+  // 1) Fallback proxy first (most reliable)
   if (FALLBACK_PROXY_URL) {
     console.log('🌟 Testing fallback proxy first...');
-    const clearance = await mintWithProxy(FALLBACK_PROXY_URL);
+    const clearance = await mintWithProxy(FALLBACK_PROXY_URL, 3);
     if (clearance) {
-      console.log('🍪 Got clearance via fallback proxy! Pushing to services...');
+      console.log('🍪 Got clearance via fallback proxy! Pushing...');
       await pushToServices(clearance, FALLBACK_PROXY_URL);
       process.exit(0);
-    } else {
-      console.log('⚠️ Fallback proxy failed. Trying free proxies...');
     }
+    console.log('⚠️ Fallback proxy failed. Falling back to free proxies...');
   }
 
-  const candidates = await findWorkingProxies(15, 800);
-  if (!candidates.length) {
-    throw new Error('No working HTTPS proxies found in this run.');
-  }
+  // 2) Big pool of verified free proxies
+  const candidates = await findWorkingProxies(30, 2000);
+  if (!candidates.length) throw new Error('No working HTTPS proxies found in this run.');
 
-  // ✅ FIXED: Testing sequentially instead of concurrently. 
-  // This prevents the GitHub Actions runner from running out of RAM and crashing.
-  console.log(`🚀 Testing ${candidates.length} verified proxies in Chrome (Sequential for maximum stability)...`);
-  for (const proxyUrl of candidates) {
-    const clearance = await mintWithProxy(proxyUrl);
+  // 3) Try them ONE BY ONE until success (sequential = reliable, no clashes)
+  for (let i = 0; i < candidates.length; i++) {
+    const proxyUrl = candidates[i];
+    console.log(`\n[${i + 1}/${candidates.length}] Minting clearance...`);
+    const clearance = await mintWithProxy(proxyUrl, 2);
     if (clearance) {
-      console.log(`🍪 Got clearance cookie via ${proxyUrl}! Pushing to services...`);
+      console.log(`🍪 SUCCESS via ${proxyUrl}! Pushing to services...`);
       await pushToServices(clearance, proxyUrl);
       process.exit(0);
     }
   }
 
-  throw new Error('All tested proxies failed Turnstile.');
+  throw new Error('All tested proxies (free + fallback) failed Turnstile.');
 }
 
 run().catch((err) => {
