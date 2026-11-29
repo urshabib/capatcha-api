@@ -12,6 +12,19 @@ const FALLBACK_PROXY_URL = (process.env.FALLBACK_PROXY_URL || process.env.PROXY_
 
 const PROXY_LIST_URL = 'https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt';
 
+// ✅ FIXED: Properly splits the URL, username, and password for Chromium
+function parseProxy(proxyUrl) {
+  try {
+    const u = new URL(proxyUrl);
+    const cfg = { server: `${u.protocol}//${u.hostname}:${u.port}` };
+    if (u.username) cfg.username = decodeURIComponent(u.username);
+    if (u.password) cfg.password = decodeURIComponent(u.password);
+    return cfg;
+  } catch {
+    return { server: proxyUrl };
+  }
+}
+
 async function fetchProxyList() {
   console.log('🌐 Fetching free proxy list (backup)...');
   try {
@@ -80,10 +93,16 @@ async function mintWithProxy(proxyUrl) {
   
   try {
     browser = await chromium.launch({
-      headless: true, // Headless uses less CPU/RAM
+      headless: false, // Uses xvfb display to render Turnstile correctly
       channel: 'chrome',
-      proxy: { server: proxyUrl },
-      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
+      proxy: parseProxy(proxyUrl), // ✅ Passes cleanly separated credentials
+      args: [
+        '--no-sandbox', 
+        '--disable-setuid-sandbox', 
+        '--disable-dev-shm-usage', 
+        '--disable-blink-features=AutomationControlled',
+        '--window-size=1280,720'
+      ],
     });
 
     context = await browser.newContext({
@@ -93,8 +112,8 @@ async function mintWithProxy(proxyUrl) {
     
     const page = await context.newPage();
 
-    // 🚀 BANDWIDTH SAVER: Block images, fonts, and CSS! 
-    // We ONLY download the HTML and the Cloudflare Turnstile JS.
+    // 🚀 BANDWIDTH SAVER: Block images, fonts, and CSS!
+    // This ensures your Webshare free tier barely uses any data.
     await page.route('**/*', (route) => {
       const type = route.request().resourceType();
       if (['image', 'media', 'font', 'stylesheet'].includes(type)) {
@@ -127,7 +146,7 @@ async function mintWithProxy(proxyUrl) {
     console.log('⚠️ No clearance cookie found after 40s.');
     return null;
   } catch (err) {
-    console.log(`⚠️ Chrome crashed or failed: ${(err.message || '').slice(0, 100)}`);
+    console.log(`⚠️ Chrome crashed or failed: ${(err.message || '').slice(0, 150)}`);
     return null;
   } finally {
     try { if (context) await context.close(); } catch {}
@@ -157,7 +176,7 @@ async function pushToServices(clearance, proxyUrl) {
 async function run() {
   if (!RENDER_URL || !ADMIN_SECRET) throw new Error('Missing RENDER_URL or ADMIN_SECRET env vars');
 
-  // 1. Try Webshare FIRST (Guaranteed success, minimal bandwidth)
+  // 1. Try Webshare FIRST
   if (FALLBACK_PROXY_URL) {
     console.log('🌟 Testing premium Webshare proxy first...');
     const clearance = await mintWithProxy(FALLBACK_PROXY_URL);
