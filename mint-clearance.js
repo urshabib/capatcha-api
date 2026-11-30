@@ -14,7 +14,7 @@ const TARGET = 'https://anything.rip/';
 const TEST_YT = 'https://youtu.be/pCa9_1ARPgs';
 const RUN_BUDGET_MS = 12 * 60 * 1000;
 const FREE_BATCH_SIZE = 200;
-const MAX_COOKIE_AGE_MS = 45 * 60 * 1000;
+const MAX_COOKIE_AGE_MS = 7 * 60 * 1000;
 
 process.on('unhandledRejection', (e) => console.error('Unhandled:', e?.message || e));
 

@@ -1,13 +1,17 @@
 name: Refresh anything.rip Clearance
 on:
   schedule:
-    - cron: '0 * * * *'
+    - cron: '*/7 * * * *'
   workflow_dispatch:
     inputs:
       force_mint:
         description: 'Force re-mint even if cookie is valid'
         type: boolean
         default: true
+
+concurrency:
+  group: refresh-clearance
+  cancel-in-progress: false
 
 jobs:
   refresh:
