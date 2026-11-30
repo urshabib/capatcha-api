@@ -1,17 +1,18 @@
 name: Refresh anything.rip Clearance
 on:
   schedule:
-    - cron: '0 * * * *'   # every hour
+    - cron: '0 * * * *'
   workflow_dispatch:
-
-concurrency:
-  group: refresh-clearance
-  cancel-in-progress: false
+    inputs:
+      force_mint:
+        description: 'Force re-mint even if cookie is valid'
+        type: boolean
+        default: true
 
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -21,11 +22,12 @@ jobs:
         run: |
           npm install --no-save patchright https-proxy-agent
           npx patchright install chrome
-      - name: Mint fresh cookie & push
+      - name: Validate / mint / push
         env:
           RENDER_URL: ${{ secrets.RENDER_URL }}
           WORKER_URL: ${{ secrets.WORKER_URL }}
           ADMIN_SECRET: ${{ secrets.ADMIN_SECRET }}
           WEBSHARE_API_KEY: ${{ secrets.WEBSHARE_API_KEY }}
           WEBSHARE_PROXY_URL: ${{ secrets.WEBSHARE_PROXY_URL }}
+          FORCE_MINT: ${{ github.event.inputs.force_mint || 'false' }}
         run: xvfb-run --auto-servernum --server-args="-screen 0 1280x720x24" node mint-clearance.js

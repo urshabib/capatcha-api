@@ -1,11 +1,10 @@
-'use strict';
 const express = require('express');
 const https = require('https');
 const http = require('http');
 const { HttpsProxyAgent } = require('https-proxy-agent');
 
 const app = express();
-app.use(express.json({ limit: '256kb' }));
+app.use(express.json());
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -17,54 +16,35 @@ app.use((req, res, next) => {
 
 const PORT = process.env.PORT || 8000;
 const BASE_URL = 'https://anything.rip';
-const BASE_HOST = 'anything.rip';
 const ADMIN_SECRET = process.env.ADMIN_SECRET || '';
 const WORKER_URL = (process.env.WORKER_URL || '').trim().replace(/\/+$/, '');
-const DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36';
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36';
 
 let clearanceCookie = (process.env.ANYTHINGRIP_CLEARANCE || '').trim();
 let activeProxyUrl = (process.env.PROXY_URL || '').trim();
-let activeUA = (process.env.ANYTHINGRIP_UA || DEFAULT_UA).trim();
+let activeUA = UA;
 let clearanceUpdatedAt = clearanceCookie ? new Date().toISOString() : null;
-let directDead = false;
 
 const jobCache = new Map();
-const inflight = new Map();
 const CACHE_TTL_MS = 10 * 60 * 1000;
-
-setInterval(() => {
-  const now = Date.now();
-  for (const [k, v] of jobCache) if (v.expiresAt <= now) jobCache.delete(k);
-}, 60000).unref();
 
 function getAgent() {
   return activeProxyUrl ? new HttpsProxyAgent(activeProxyUrl) : undefined;
 }
 
-function clientHints() {
-  const m = activeUA.match(/Chrome\/(\d+)/);
-  const v = m ? m[1] : '158';
-  const platform = /Windows/i.test(activeUA) ? '"Windows"' : /Mac/i.test(activeUA) ? '"macOS"' : '"Linux"';
-  return {
-    'Sec-CH-UA': `"Chromium";v="${v}", "Not.A/Brand";v="24"`,
-    'Sec-CH-UA-Mobile': '?0',
-    'Sec-CH-UA-Platform': platform,
-    'Accept-Language': 'en-US,en;q=0.9',
-  };
-}
-
 function getBaseHeaders(extra = {}) {
   return {
     'User-Agent': activeUA,
-    Referer: `${BASE_URL}/`,
-    Cookie: `clearance=${clearanceCookie}`,
+    'Referer': `${BASE_URL}/`,
+    'Origin': BASE_URL,
+    'Cookie': `clearance=${clearanceCookie}`,
     'Accept-Encoding': 'identity',
-    ...clientHints(),
     ...extra,
   };
 }
 
-function requestJson(url, method = 'GET', extraHeaders = {}, useProxy = directDead) {
+// Direct-first; on 401/403 retry once via the minting proxy.
+function requestJson(url, method = 'GET', extraHeaders = {}, useProxy = false) {
   return new Promise((resolve, reject) => {
     const parsed = new URL(url);
     let settled = false;
@@ -73,47 +53,48 @@ function requestJson(url, method = 'GET', extraHeaders = {}, useProxy = directDe
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (err) reject(err); else resolve(val);
+      if (err) reject(err);
+      else resolve(val);
     };
     const timer = setTimeout(() => {
       try { req.destroy(); } catch {}
       done(new Error('Request timed out'));
-    }, 20000);
+    }, 15000);
 
-    req = https.request({
-      hostname: parsed.hostname,
-      port: parsed.port || 443,
-      path: parsed.pathname + parsed.search,
-      method,
-      headers: getBaseHeaders(extraHeaders),
-      agent: useProxy ? getAgent() : undefined,
-    }, (res) => {
-      let body = '';
-      res.setEncoding('utf8');
-      res.on('data', (c) => { body += c; });
-      res.on('error', (e) => done(e));
-      res.on('end', () => {
-        if ((res.statusCode === 401 || res.statusCode === 403) && !useProxy && activeProxyUrl) {
-          settled = true;
-          clearTimeout(timer);
-          directDead = true;
-          return requestJson(url, method, extraHeaders, true).then(resolve, reject);
-        }
-        if (res.statusCode < 200 || res.statusCode >= 300) {
-          const e = new Error(`HTTP ${res.statusCode}: ${body.slice(0, 200)}`);
-          if (res.statusCode === 401 || res.statusCode === 403) e.code = 'CLEARANCE_EXPIRED';
-          return done(e);
-        }
-        try { done(null, JSON.parse(body)); }
-        catch { done(new Error(`Invalid JSON: ${body.slice(0, 200)}`)); }
-      });
-    });
-    req.on('error', (e) => done(e));
+    req = https.request(
+      {
+        hostname: parsed.hostname,
+        port: parsed.port || 443,
+        path: parsed.pathname + parsed.search,
+        method,
+        headers: getBaseHeaders(extraHeaders),
+        agent: useProxy ? getAgent() : undefined,
+      },
+      (res) => {
+        let body = '';
+        res.on('data', (chunk) => (body += chunk));
+        res.on('end', () => {
+          if ((res.statusCode === 401 || res.statusCode === 403) && !useProxy && activeProxyUrl) {
+            settled = true;
+            clearTimeout(timer);
+            return requestJson(url, method, extraHeaders, true).then(resolve, reject);
+          }
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            const e = new Error(`HTTP ${res.statusCode}: ${body.slice(0, 200)}`);
+            if (res.statusCode === 401 || res.statusCode === 403) e.code = 'CLEARANCE_EXPIRED';
+            return done(e);
+          }
+          try { done(null, JSON.parse(body)); }
+          catch { done(new Error(`Invalid JSON: ${body.slice(0, 200)}`)); }
+        });
+      }
+    );
+    req.on('error', (err) => done(err));
     req.end();
   });
 }
 
-function openRipSSE(youtubeUrl, useProxy = directDead) {
+function openRipSSE(youtubeUrl, useProxy = false) {
   return new Promise((resolve, reject) => {
     const sseUrl = new URL(`${BASE_URL}/rip?url=${encodeURIComponent(youtubeUrl)}`);
     let settled = false;
@@ -123,143 +104,130 @@ function openRipSSE(youtubeUrl, useProxy = directDead) {
       settled = true;
       clearTimeout(timer);
       try { req.destroy(); } catch {}
-      if (err) reject(err); else resolve(data);
+      if (err) reject(err);
+      else resolve(data);
     };
-    const timer = setTimeout(() => finish(new Error('SSE /rip timed out')), 60000);
+    const timer = setTimeout(() => finish(new Error('SSE /rip timed out')), 20000);
 
-    req = https.request({
-      hostname: sseUrl.hostname,
-      port: 443,
-      path: sseUrl.pathname + sseUrl.search,
-      method: 'GET',
-      headers: getBaseHeaders({ Accept: 'text/event-stream', 'Cache-Control': 'no-cache' }),
-      agent: useProxy ? getAgent() : undefined,
-    }, (res) => {
-      if ((res.statusCode === 401 || res.statusCode === 403) && !useProxy && activeProxyUrl) {
-        res.resume();
-        settled = true;
-        clearTimeout(timer);
-        directDead = true;
-        try { req.destroy(); } catch {}
-        return openRipSSE(youtubeUrl, true).then(resolve, reject);
-      }
-      if (res.statusCode !== 200) {
-        res.resume();
-        const e = new Error(`SSE /rip returned HTTP ${res.statusCode}`);
-        if (res.statusCode === 401 || res.statusCode === 403) e.code = 'CLEARANCE_EXPIRED';
-        return finish(e);
-      }
-      let buffer = '';
-      let currentEvent = 'message';
-      let jobId = null;
-      res.setEncoding('utf8');
-      res.on('error', (e) => finish(e));
-      res.on('data', (chunk) => {
-        buffer += chunk;
-        const lines = buffer.split(/\r?\n/);
-        buffer = lines.pop() || '';
-        for (const line of lines) {
-          if (line.startsWith('event:')) {
-            currentEvent = line.slice(6).trim();
-          } else if (line.startsWith('data:')) {
-            const raw = line.slice(5).trim();
-            let parsed = raw;
-            try { parsed = JSON.parse(raw); } catch {}
-            if (currentEvent === 'start') {
-              jobId = (parsed && typeof parsed === 'object') ? (parsed.id || parsed.jobId) : parsed;
-            } else if (currentEvent === 'ready') {
-              if (!jobId && parsed && typeof parsed === 'object') jobId = parsed.id || (parsed.ready && parsed.ready.id);
-            } else if (currentEvent === 'formats') {
-              return finish(null, { jobId, formats: parsed });
-            } else if (currentEvent === 'fail' || currentEvent === 'error') {
-              return finish(new Error(`Rip failed: ${typeof parsed === 'string' ? parsed : JSON.stringify(parsed).slice(0, 200)}`));
+    req = https.request(
+      {
+        hostname: sseUrl.hostname,
+        port: 443,
+        path: sseUrl.pathname + sseUrl.search,
+        method: 'GET',
+        headers: getBaseHeaders({ Accept: 'text/event-stream' }),
+        agent: useProxy ? getAgent() : undefined,
+      },
+      (res) => {
+        if ((res.statusCode === 401 || res.statusCode === 403) && !useProxy && activeProxyUrl) {
+          res.resume();
+          settled = true;
+          clearTimeout(timer);
+          try { req.destroy(); } catch {}
+          return openRipSSE(youtubeUrl, true).then(resolve, reject);
+        }
+        if (res.statusCode !== 200) {
+          res.resume();
+          const e = new Error(`SSE /rip returned HTTP ${res.statusCode}`);
+          if (res.statusCode === 401 || res.statusCode === 403) e.code = 'CLEARANCE_EXPIRED';
+          return finish(e);
+        }
+        let buffer = '';
+        let currentEvent = 'message';
+        let jobId = null;
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          buffer += chunk;
+          const lines = buffer.split(/\r?\n/);
+          buffer = lines.pop() || '';
+          for (const line of lines) {
+            if (line.startsWith('event:')) {
+              currentEvent = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
+              const raw = line.slice(5).trim();
+              let parsed = raw;
+              try { parsed = JSON.parse(raw); } catch {}
+              if (currentEvent === 'start') {
+                jobId = parsed.id || parsed.jobId || parsed;
+              } else if (currentEvent === 'formats') {
+                return finish(null, { jobId, formats: parsed });
+              } else if (currentEvent === 'fail' || currentEvent === 'error') {
+                return finish(new Error(`Rip failed: ${typeof parsed === 'string' ? parsed : JSON.stringify(parsed).slice(0, 200)}`));
+              }
             }
           }
-        }
-      });
-      res.on('end', () => finish(new Error('SSE ended before formats event')));
-    });
+        });
+        res.on('end', () => finish(new Error('SSE ended before formats event')));
+        res.on('error', (e) => finish(e));
+      }
+    );
     req.on('error', (e) => finish(e));
     req.end();
   });
 }
 
-// ---- FORMAT PICKING (schema-agnostic + server-verified) ----
-function normalizeFormats(formats) {
-  if (!formats) return [];
-  if (Array.isArray(formats)) return formats.map((item, idx) => ({ idx, item }));
-  if (Array.isArray(formats.formats)) return formats.formats.map((item, idx) => ({ idx, item }));
-  if (typeof formats === 'object') {
-    return Object.keys(formats).map((k) => ({ idx: /^\d+$/.test(k) ? Number(k) : k, item: formats[k] }));
-  }
-  return [];
-}
-
-function scoreAudio(entry) {
-  const it = entry.item;
-  if (it == null) return null;
-
-  if (typeof it === 'string') {
-    if (!/\baudio\b|m4a|opus|mp3|aac/i.test(it)) return null;
-    const br = it.match(/\((\d+)\s*k\)/i);
-    return (/(m4a|aac|mp4a)/i.test(it) ? 1e9 : 0) + (br ? Number(br[1]) * 1000 : 0);
-  }
-  if (typeof it !== 'object') return null;
-
-  const strings = Object.values(it).filter((v) => typeof v === 'string').join(' ').toLowerCase();
-  const media = String(it.media || it.type || it.kind || '').toLowerCase();
-  const mime = String(it.mimeType || it.mime || it.contentType || '').toLowerCase();
-  const isAudio =
-    media === 'audio' ||
-    mime.startsWith('audio') ||
-    /\baudio\b/.test(strings) ||
-    (it.vcodec === 'none' && it.acodec && it.acodec !== 'none');
-  if (!isAudio) return null;
-
-  let bitrate = Number(it.bitrate || it.abr || it.tbr || it.bandwidth || 0) || 0;
-  if (!bitrate) {
-    const br = strings.match(/\((\d+)\s*k\)/i);
-    if (br) bitrate = Number(br[1]);
-  }
-  const preferM4a = /(m4a|mp4a|aac|mp4)/i.test(strings) || mime.includes('mp4');
-  return (preferM4a ? 1e9 : 0) + bitrate * 1000;
-}
-
-async function selectAudioFormat(jobId, formats) {
-  const entries = normalizeFormats(formats);
-  if (!entries.length) throw new Error('Empty formats payload');
-
-  const candidates = entries
-    .map((e) => ({ idx: e.idx, score: scoreAudio(e) }))
-    .filter((e) => e.score !== null)
-    .sort((a, b) => b.score - a.score);
-
-  const tried = new Set();
-  const attempt = async (idx) => {
-    tried.add(String(idx));
-    try {
-      const r = await requestJson(`${BASE_URL}/format/${jobId}/${idx}`, 'POST', { Origin: BASE_URL });
-      if (r && r.media === 'audio') return { idx, info: r };
-    } catch (e) {
-      console.log(`[format ${idx}] ${e.message}`);
-    }
-    return null;
-  };
-
-  for (const c of candidates) {
-    const hit = await attempt(c.idx);
-    if (hit) return hit;
+function pickBestAudioFormat(formats) {
+  // Unwrap nested formats arrays if anything.rip sends { formats: [...] } or { list: [...] }
+  let raw = formats;
+  if (raw && !Array.isArray(raw) && typeof raw === 'object') {
+    if (Array.isArray(raw.formats)) raw = raw.formats;
+    else if (Array.isArray(raw.list)) raw = raw.list;
+    else if (Array.isArray(raw.items)) raw = raw.items;
   }
 
-  // Self-correcting fallback: ask the server about every index (audio is usually last).
-  console.log('[format] no schema match — probing indices directly');
-  const order = entries.map((e) => e.idx).reverse().slice(0, 30);
-  for (const idx of order) {
-    if (tried.has(String(idx))) continue;
-    const hit = await attempt(idx);
-    if (hit) return hit;
+  const list = Array.isArray(raw)
+    ? raw.map((item, idx) => ({ item, idx }))
+    : Object.entries(raw || {}).map(([key, item]) => ({ item, idx: key }));
+
+  const candidates = list
+    .map(({ item, idx }) => {
+      if (item == null) return null;
+
+      const isObj = typeof item === 'object';
+      const label = isObj
+        ? String(item.label || item.name || item.title || item.text || item.desc || '').toLowerCase()
+        : String(item).toLowerCase();
+      const mime = isObj ? String(item.mimeType || item.mime || item.type || '').toLowerCase() : '';
+      const ext = isObj ? String(item.ext || item.container || item.format || '').toLowerCase() : '';
+      const vcodec = isObj ? String(item.vcodec || '').toLowerCase() : '';
+      const combined = `${label} ${mime} ${ext}`;
+
+      const isVideo = /\b(144|240|360|480|720|1080|1440|2160)p\b/i.test(combined) ||
+        (isObj && item.media === 'video');
+
+      const isAudio =
+        !isVideo && (
+          mime.startsWith('audio') ||
+          (isObj && (item.media === 'audio' || item.kind === 'audio' || item.audioOnly === true)) ||
+          vcodec === 'none' ||
+          /\baudio\b|\bm4a\b|\bopus\b|\bmp3\b|\baac\b|\bogg\b/i.test(combined)
+        );
+
+      if (!isAudio) return null;
+
+      const formatId = isObj
+        ? (item.index ?? item.formatId ?? item.id ?? item.itag ?? idx)
+        : idx;
+
+      let bitrate = isObj ? Number(item.bitrate || item.abr || item.averageBitrate || 0) : 0;
+      if (!bitrate) {
+        const m = combined.match(/(\d+(?:\.\d+)?)\s*k(?:bps)?\b/i);
+        if (m) bitrate = parseFloat(m[1]);
+      }
+
+      const isM4a = mime.includes('mp4') || ext === 'm4a' || /\bm4a\b/i.test(combined);
+      // Prefer m4a for widest browser/iOS compatibility, then highest bitrate
+      const score = (isM4a ? 100000 : 0) + bitrate * 10;
+      return { formatId, score, item };
+    })
+    .filter(Boolean);
+
+  if (!candidates.length) {
+    console.error('[pickBestAudioFormat] No audio match in payload:', JSON.stringify(formats).slice(0, 500));
+    throw new Error('No audio-only format available');
   }
-  throw new Error('No audio-only format available');
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates[0];
 }
 
 async function resolveAudio(youtubeUrl) {
@@ -270,73 +238,67 @@ async function resolveAudio(youtubeUrl) {
   }
   const cached = jobCache.get(youtubeUrl);
   if (cached && Date.now() < cached.expiresAt) return cached;
-  if (inflight.has(youtubeUrl)) return inflight.get(youtubeUrl);
 
-  const task = (async () => {
-    const { jobId, formats } = await openRipSSE(youtubeUrl);
-    if (!jobId) throw new Error('Failed to extract jobId from SSE');
-    console.log('[formats]', JSON.stringify(formats).slice(0, 600));
-    const picked = await selectAudioFormat(jobId, formats);
-    console.log(`[picked] index=${picked.idx} ${picked.info.filename}`);
-    const entry = {
-      jobId,
-      formatIndex: picked.idx,
-      filename: picked.info.filename || `${jobId}.m4a`,
-      size: picked.info.total || null,
-      downloadUrl: `${BASE_URL}/dl/${jobId}`,
-      expiresAt: Date.now() + CACHE_TTL_MS,
-    };
-    jobCache.set(youtubeUrl, entry);
-    return entry;
-  })();
+  const { jobId, formats } = await openRipSSE(youtubeUrl);
+  if (!jobId) throw new Error('Failed to extract jobId from SSE start event');
+  const bestAudio = pickBestAudioFormat(formats);
+  const fmtData = await requestJson(`${BASE_URL}/format/${jobId}/${bestAudio.formatId}`, 'POST');
+  if (fmtData.media && fmtData.media !== 'audio') {
+    throw new Error(`Expected audio media, got: ${fmtData.media}`);
+  }
 
-  inflight.set(youtubeUrl, task);
-  try { return await task; } finally { inflight.delete(youtubeUrl); }
+  const entry = {
+    jobId,
+    filename: fmtData.filename || `${jobId}.m4a`,
+    size: fmtData.total || null,
+    downloadUrl: `${BASE_URL}/dl/${jobId}`,
+    expiresAt: Date.now() + CACHE_TTL_MS,
+  };
+  jobCache.set(youtubeUrl, entry);
+  return entry;
 }
 
-function pipeAudioStream(targetUrl, clientReq, clientRes, redirectsLeft = 3, useProxy = directDead) {
+// Direct-first stream (0 proxy bandwidth); proxy fallback only on 401/403.
+function pipeAudioStream(targetUrl, clientReq, clientRes, redirectsLeft = 3, useProxy = false) {
   const parsed = new URL(targetUrl);
   const lib = parsed.protocol === 'https:' ? https : http;
-  const sameSite = parsed.hostname === BASE_HOST;
-  const headers = sameSite ? getBaseHeaders() : { 'User-Agent': activeUA, 'Accept-Encoding': 'identity' };
+  const headers = getBaseHeaders();
   if (clientReq.headers.range) headers.Range = clientReq.headers.range;
 
-  const upstreamReq = lib.request({
-    hostname: parsed.hostname,
-    port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
-    path: parsed.pathname + parsed.search,
-    method: 'GET',
-    headers,
-    agent: useProxy && parsed.protocol === 'https:' ? getAgent() : undefined,
-    timeout: 30000,
-  }, (upstreamRes) => {
-    if ([301, 302, 307, 308].includes(upstreamRes.statusCode) && upstreamRes.headers.location && redirectsLeft > 0) {
-      upstreamRes.resume();
-      const nextUrl = new URL(upstreamRes.headers.location, targetUrl).toString();
-      return pipeAudioStream(nextUrl, clientReq, clientRes, redirectsLeft - 1, useProxy);
+  const upstreamReq = lib.request(
+    {
+      hostname: parsed.hostname,
+      port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+      path: parsed.pathname + parsed.search,
+      method: 'GET',
+      headers,
+      agent: useProxy && parsed.protocol === 'https:' ? getAgent() : undefined,
+      timeout: 25000,
+    },
+    (upstreamRes) => {
+      if ([301, 302, 307, 308].includes(upstreamRes.statusCode) && upstreamRes.headers.location && redirectsLeft > 0) {
+        upstreamRes.resume();
+        const nextUrl = new URL(upstreamRes.headers.location, targetUrl).toString();
+        return pipeAudioStream(nextUrl, clientReq, clientRes, redirectsLeft - 1, useProxy);
+      }
+      if ((upstreamRes.statusCode === 401 || upstreamRes.statusCode === 403) && !useProxy && activeProxyUrl) {
+        upstreamRes.resume();
+        console.log('[Stream] Direct got', upstreamRes.statusCode, '— retrying via proxy');
+        return pipeAudioStream(targetUrl, clientReq, clientRes, redirectsLeft, true);
+      }
+      for (const key of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'content-disposition']) {
+        if (upstreamRes.headers[key]) clientRes.setHeader(key, upstreamRes.headers[key]);
+      }
+      clientRes.status(upstreamRes.statusCode || 200);
+      upstreamRes.pipe(clientRes);
     }
-    if ((upstreamRes.statusCode === 401 || upstreamRes.statusCode === 403) && !useProxy && activeProxyUrl) {
-      upstreamRes.resume();
-      directDead = true;
-      return pipeAudioStream(targetUrl, clientReq, clientRes, redirectsLeft, true);
-    }
-    upstreamRes.on('error', () => {
-      if (!clientRes.headersSent) clientRes.status(502).json({ ok: false, error: 'upstream stream error' });
-      else clientRes.end();
-    });
-    for (const key of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'content-disposition']) {
-      if (upstreamRes.headers[key]) clientRes.setHeader(key, upstreamRes.headers[key]);
-    }
-    clientRes.status(upstreamRes.statusCode || 200);
-    upstreamRes.pipe(clientRes);
-  });
-
+  );
   upstreamReq.on('timeout', () => upstreamReq.destroy(new Error('Upstream stream timed out')));
   upstreamReq.on('error', (err) => {
     if (!clientRes.headersSent) clientRes.status(502).json({ ok: false, error: err.message });
     else clientRes.end();
   });
-  clientRes.on('close', () => upstreamReq.destroy());
+  clientReq.on('close', () => upstreamReq.destroy());
   upstreamReq.end();
 }
 
@@ -347,23 +309,15 @@ app.get('/health', (_req, res) => {
     hasClearance: Boolean(clearanceCookie),
     clearanceUpdatedAt,
     usingProxy: Boolean(activeProxyUrl),
-    directDead,
     workerRouting: Boolean(WORKER_URL),
-    ua: activeUA,
     cachedJobs: jobCache.size,
   });
 });
 
-function adminGuard(req, res) {
-  if (!ADMIN_SECRET || req.headers['x-admin-secret'] !== ADMIN_SECRET) {
-    res.status(401).json({ ok: false, error: 'Unauthorized' });
-    return false;
-  }
-  return true;
-}
-
 app.post('/admin/clearance', (req, res) => {
-  if (!adminGuard(req, res)) return;
+  if (ADMIN_SECRET && req.headers['x-admin-secret'] !== ADMIN_SECRET) {
+    return res.status(401).json({ ok: false, error: 'Unauthorized' });
+  }
   const { clearance, proxyUrl, userAgent } = req.body || {};
   if (!clearance || typeof clearance !== 'string') {
     return res.status(400).json({ ok: false, error: 'Missing clearance string' });
@@ -372,15 +326,22 @@ app.post('/admin/clearance', (req, res) => {
   if (proxyUrl && typeof proxyUrl === 'string') activeProxyUrl = proxyUrl.trim();
   if (userAgent && typeof userAgent === 'string') activeUA = userAgent.trim();
   clearanceUpdatedAt = new Date().toISOString();
-  directDead = false;
   jobCache.clear();
-  console.log(`[admin] updated at ${clearanceUpdatedAt}`);
+  console.log(`[Admin] Updated clearance + proxy + UA at ${clearanceUpdatedAt}`);
   res.json({ ok: true, clearanceUpdatedAt, usingProxy: Boolean(activeProxyUrl) });
 });
 
 app.get('/admin/clearance', (req, res) => {
-  if (!adminGuard(req, res)) return;
-  res.json({ ok: true, clearance: clearanceCookie, proxyUrl: activeProxyUrl, userAgent: activeUA, clearanceUpdatedAt });
+  if (ADMIN_SECRET && req.headers['x-admin-secret'] !== ADMIN_SECRET) {
+    return res.status(401).json({ ok: false, error: 'Unauthorized' });
+  }
+  res.json({
+    ok: true,
+    clearance: clearanceCookie,
+    proxyUrl: activeProxyUrl,
+    userAgent: activeUA,
+    clearanceUpdatedAt,
+  });
 });
 
 app.get('/resolve', async (req, res) => {
@@ -389,7 +350,8 @@ app.get('/resolve', async (req, res) => {
   try {
     const result = await resolveAudio(String(url));
     const proto = req.headers['x-forwarded-proto'] || req.protocol;
-    const renderStream = `${proto}://${req.get('host')}/stream/${result.jobId}`;
+    const host = req.get('host');
+    const renderStream = `${proto}://${host}/stream/${result.jobId}`;
     res.json({
       ok: true,
       jobId: result.jobId,
@@ -399,7 +361,7 @@ app.get('/resolve', async (req, res) => {
       fallbackStreamUrl: renderStream,
     });
   } catch (err) {
-    const expired = err.code === 'CLEARANCE_EXPIRED' || err.code === 'CLEARANCE_MISSING';
+    const expired = err.code === 'CLEARANCE_EXPIRED' || err.code === 'CLEARANCE_MISSING' || err.message.includes('Human check');
     res.status(expired ? 401 : 500).json({
       ok: false,
       code: expired ? 'CLEARANCE_EXPIRED' : 'RESOLVE_FAILED',
@@ -410,7 +372,9 @@ app.get('/resolve', async (req, res) => {
 
 app.get('/stream/:jobId', (req, res) => {
   const { jobId } = req.params;
-  if (!/^[a-f0-9]+$/i.test(jobId)) return res.status(400).json({ ok: false, error: 'Invalid jobId' });
+  if (!/^[a-f0-9]+$/i.test(jobId)) {
+    return res.status(400).json({ ok: false, error: 'Invalid jobId' });
+  }
   pipeAudioStream(`${BASE_URL}/dl/${jobId}`, req, res);
 });
 
@@ -422,7 +386,7 @@ app.get('/stream', async (req, res) => {
     if (WORKER_URL) return res.redirect(302, `${WORKER_URL}/dl/${result.jobId}`);
     pipeAudioStream(result.downloadUrl, req, res);
   } catch (err) {
-    const expired = err.code === 'CLEARANCE_EXPIRED' || err.code === 'CLEARANCE_MISSING';
+    const expired = err.code === 'CLEARANCE_EXPIRED' || err.code === 'CLEARANCE_MISSING' || err.message.includes('Human check');
     res.status(expired ? 401 : 500).json({
       ok: false,
       code: expired ? 'CLEARANCE_EXPIRED' : 'STREAM_FAILED',
@@ -431,4 +395,6 @@ app.get('/stream', async (req, res) => {
   }
 });
 
-app.listen(PORT, '0.0.0.0', () => console.log(`⚡ listening on ${PORT}`));
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`⚡ anything.rip Audio API listening on http://0.0.0.0:${PORT}`);
+});
