@@ -28,6 +28,14 @@ let clearanceUpdatedAt = clearanceCookie ? new Date().toISOString() : null;
 const jobCache = new Map();
 const CACHE_TTL_MS = 10 * 60 * 1000;
 
+
+function buildWorkerUrl(jobId) {
+  if (!WORKER_URL) return null;
+  const token = Buffer.from(JSON.stringify({ c: clearanceCookie, u: activeUA })).toString('base64url');
+  return `${WORKER_URL}/dl/${jobId}?t=${token}`;
+}
+
+
 function getAgent() {
   return activeProxyUrl ? new HttpsProxyAgent(activeProxyUrl) : undefined;
 }
@@ -357,7 +365,7 @@ app.get('/resolve', async (req, res) => {
       jobId: result.jobId,
       filename: result.filename,
       size: result.size,
-      streamUrl: WORKER_URL ? `${WORKER_URL}/dl/${result.jobId}` : renderStream,
+      streamUrl: buildWorkerUrl(result.jobId) || renderStream,
       fallbackStreamUrl: renderStream,
     });
   } catch (err) {
@@ -383,7 +391,8 @@ app.get('/stream', async (req, res) => {
   if (!url) return res.status(400).json({ ok: false, error: 'Missing ?url= parameter' });
   try {
     const result = await resolveAudio(String(url));
-    if (WORKER_URL) return res.redirect(302, `${WORKER_URL}/dl/${result.jobId}`);
+    const workerStream = buildWorkerUrl(result.jobId);
+    if (workerStream) return res.redirect(302, workerStream);
     pipeAudioStream(result.downloadUrl, req, res);
   } catch (err) {
     const expired = err.code === 'CLEARANCE_EXPIRED' || err.code === 'CLEARANCE_MISSING' || err.message.includes('Human check');
