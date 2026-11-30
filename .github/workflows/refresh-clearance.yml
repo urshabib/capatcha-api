@@ -1,7 +1,7 @@
 name: Refresh anything.rip Clearance
 on:
   schedule:
-    - cron: '0 * * * *'
+    - cron: '*/7 * * * *'
   workflow_dispatch:
     inputs:
       force_mint:
@@ -16,7 +16,7 @@ concurrency:
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 70
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -26,7 +26,7 @@ jobs:
         run: |
           npm install --no-save patchright https-proxy-agent
           npx patchright install chrome
-      - name: Refresh every 10 mins (6x per hour)
+      - name: Validate / mint / push
         env:
           RENDER_URL: ${{ secrets.RENDER_URL }}
           WORKER_URL: ${{ secrets.WORKER_URL }}
@@ -34,12 +34,4 @@ jobs:
           WEBSHARE_API_KEY: ${{ secrets.WEBSHARE_API_KEY }}
           WEBSHARE_PROXY_URL: ${{ secrets.WEBSHARE_PROXY_URL }}
           FORCE_MINT: ${{ github.event.inputs.force_mint || 'false' }}
-        run: |
-          for i in 1 2 3 4 5 6; do
-            echo "=== Cycle $i/6 ($(date -u)) ==="
-            xvfb-run --auto-servernum --server-args="-screen 0 1280x720x24" node mint-clearance.js || true
-            if [ "$i" -lt 6 ]; then
-              echo "⏳ Sleeping 10 minutes..."
-              sleep 600
-            fi
-          done
+        run: xvfb-run --auto-servernum --server-args="-screen 0 1280x720x24" node mint-clearance.js
