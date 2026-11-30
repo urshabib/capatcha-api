@@ -1,7 +1,5 @@
 name: Refresh anything.rip Clearance
 on:
-  schedule:
-    - cron: '*/7 * * * *'
   workflow_dispatch:
     inputs:
       force_mint:
