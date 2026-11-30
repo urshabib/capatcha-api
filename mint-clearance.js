@@ -2,7 +2,7 @@ const { chromium } = require('patchright');
 const https = require('https');
 const { HttpsProxyAgent } = require('https-proxy-agent');
 
-const RENDER_URL = process.env.RENDER_URL; // full URL: https://xxx.onrender.com/admin/clearance
+const RENDER_URL = process.env.RENDER_URL;
 const WORKER_URL = (process.env.WORKER_URL || '').trim().replace(/\/+$/, '');
 const ADMIN_SECRET = process.env.ADMIN_SECRET;
 const WEBSHARE_API_KEY = process.env.WEBSHARE_API_KEY || '';
@@ -38,6 +38,80 @@ async function fetchWebshareProxies() {
   return out;
 }
 
+// ---- Free proxy sources ----
+const FREE_PROXY_FEEDS = [
+  'https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt',
+  'https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt',
+];
+
+async function fetchFreeProxies() {
+  const set = new Set();
+  for (const url of FREE_PROXY_FEEDS) {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
+      if (!res.ok) continue;
+      const text = await res.text();
+      for (let line of text.split(/\r?\n/)) {
+        line = line.trim();
+        if (!line) continue;
+        if (!line.startsWith('http://') && !line.startsWith('https://')) {
+          line = `http://${line}`;
+        }
+        try {
+          new URL(line);
+          set.add(line);
+        } catch {}
+      }
+    } catch {}
+  }
+  return [...set].sort(() => Math.random() - 0.5).slice(0, 200);
+}
+
+function testHttpProxy(proxyUrl, timeoutMs = 6000) {
+  return new Promise((resolve) => {
+    const start = Date.now();
+    let settled = false;
+    const agent = new HttpsProxyAgent(proxyUrl);
+    const done = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { req.destroy(); } catch {}
+      try { agent.destroy(); } catch {}
+      resolve(result);
+    };
+    const timer = setTimeout(() => done(null), timeoutMs);
+    let req;
+    try {
+      req = https.request({
+        hostname: 'anything.rip',
+        port: 443,
+        path: '/',
+        method: 'GET',
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+        agent,
+      }, (res) => {
+        res.resume();
+        done(res.statusCode >= 200 && res.statusCode < 400 ? { proxyUrl, ms: Date.now() - start } : null);
+      });
+      req.on('error', () => done(null));
+      req.end();
+    } catch { done(null); }
+  });
+}
+
+async function findWorkingHttpProxies(proxiesToTest) {
+  console.log(`🔎 Testing ${proxiesToTest.length} free proxies for HTTP connectivity...`);
+  const working = [];
+  for (let i = 0; i < proxiesToTest.length; i += 50) {
+    const batch = proxiesToTest.slice(i, i + 50);
+    const results = await Promise.all(batch.map(p => testHttpProxy(p, 6000)));
+    for (const r of results) if (r) working.push(r);
+  }
+  working.sort((a, b) => a.ms - b.ms);
+  return working.map(w => w.proxyUrl);
+}
+
 function parseProxyForChrome(proxyUrl) {
   const u = new URL(proxyUrl);
   const cfg = { server: `${u.hostname}:${u.port}` };
@@ -60,7 +134,6 @@ async function clickTurnstile(page) {
   return false;
 }
 
-// ---- Mint (only runs when the existing cookie is dead) ----
 async function mintWithProxy(proxyUrl) {
   console.log(`\n🔐 Minting via ${safeLog(proxyUrl)}`);
   const browser = await chromium.launch({
@@ -71,7 +144,6 @@ async function mintWithProxy(proxyUrl) {
   });
   const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
 
-  // Bandwidth saver: kill images/fonts/media. Scripts/CSS/HTML stay (Turnstile needs them).
   await context.route('**/*', (route) => {
     const t = route.request().resourceType();
     if (['image', 'media', 'font'].includes(t)) return route.abort();
@@ -114,7 +186,6 @@ async function mintWithProxy(proxyUrl) {
   }
 }
 
-// ---- Cheap check (~1-2KB): open SSE through same proxy+UA, kill on first event ----
 function verifyClearance(proxyUrl, clearance, userAgent) {
   return new Promise((resolve) => {
     const agent = proxyUrl ? new HttpsProxyAgent(proxyUrl) : undefined;
@@ -130,32 +201,29 @@ function verifyClearance(proxyUrl, clearance, userAgent) {
     };
     const timer = setTimeout(() => done(false, 'verify timeout'), 20000);
     try {
-      req = https.request(
-        {
-          hostname: 'anything.rip',
-          port: 443,
-          path: `/rip?url=${encodeURIComponent(TEST_YT)}`,
-          method: 'GET',
-          headers: {
-            'User-Agent': userAgent,
-            Accept: 'text/event-stream',
-            Referer: TARGET,
-            Cookie: `clearance=${clearance}`,
-            'Accept-Encoding': 'identity',
-          },
-          agent,
+      req = https.request({
+        hostname: 'anything.rip',
+        port: 443,
+        path: `/rip?url=${encodeURIComponent(TEST_YT)}`,
+        method: 'GET',
+        headers: {
+          'User-Agent': userAgent,
+          Accept: 'text/event-stream',
+          Referer: TARGET,
+          Cookie: `clearance=${clearance}`,
+          'Accept-Encoding': 'identity',
         },
-        (res) => {
-          if (res.statusCode !== 200) { res.resume(); return done(false, `HTTP ${res.statusCode}`); }
-          const ct = res.headers['content-type'] || '';
-          if (!ct.includes('text/event-stream')) { res.resume(); return done(false, `content-type: ${ct}`); }
-          let buf = '';
-          res.setEncoding('utf8');
-          res.on('data', (c) => { buf += c; if (buf.includes('event:')) done(true, 'SSE OK'); });
-          res.on('end', () => done(false, 'stream ended early'));
-          res.on('error', () => done(false, 'response error'));
-        }
-      );
+        agent,
+      }, (res) => {
+        if (res.statusCode !== 200) { res.resume(); return done(false, `HTTP ${res.statusCode}`); }
+        const ct = res.headers['content-type'] || '';
+        if (!ct.includes('text/event-stream')) { res.resume(); return done(false, `content-type: ${ct}`); }
+        let buf = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => { buf += c; if (buf.includes('event:')) done(true, 'SSE OK'); });
+        res.on('end', () => done(false, 'stream ended early'));
+        res.on('error', () => done(false, 'response error'));
+      });
       req.on('error', (e) => done(false, e.message));
       req.end();
     } catch (e) { done(false, e.message); }
@@ -215,37 +283,67 @@ async function run() {
     }
   }
 
-  // 2) MINT via Webshare sticky proxies.
-  if (!WEBSHARE_API_KEY && !WEBSHARE_PROXY_URL) throw new Error('Set WEBSHARE_API_KEY or WEBSHARE_PROXY_URL');
+  // 2) Try Webshare first
   let proxies = [];
-  if (WEBSHARE_API_KEY) {
-    proxies = await fetchWebshareProxies();
-    console.log(`📦 Webshare: ${proxies.length} valid sticky proxies loaded.`);
-  }
-  if (WEBSHARE_PROXY_URL) proxies.unshift(WEBSHARE_PROXY_URL);
-  if (!proxies.length) throw new Error('Webshare returned no valid proxies.');
-  proxies = proxies.sort(() => Math.random() - 0.5).slice(0, MAX_PROXIES);
-
-  const started = Date.now();
-  for (const proxyUrl of proxies) {
-    if (Date.now() - started > RUN_BUDGET_MS) { console.log('🕒 Run budget exhausted.'); break; }
-    const minted = await mintWithProxy(proxyUrl);
-    if (!minted) continue;
-
-    console.log('🔎 Verifying cookie through same proxy + UA...');
-    const check = await verifyClearance(proxyUrl, minted.clearance, minted.userAgent);
-    if (!check.ok) {
-      console.log(`❌ Verification failed (${check.why}) — NOT pushing. Next proxy.`);
-      continue;
+  if (WEBSHARE_API_KEY || WEBSHARE_PROXY_URL) {
+    if (WEBSHARE_API_KEY) {
+      proxies = await fetchWebshareProxies();
+      console.log(`📦 Webshare: ${proxies.length} valid sticky proxies loaded.`);
     }
-    const payload = { clearance: minted.clearance, proxyUrl, userAgent: minted.userAgent };
-    console.log('✅ Verified. Pushing to services...');
-    await pushRender(payload);
-    await pushWorker(payload);
-    console.log('🎉 Done.');
-    process.exit(0);
+    if (WEBSHARE_PROXY_URL) proxies.unshift(WEBSHARE_PROXY_URL);
+    proxies = proxies.sort(() => Math.random() - 0.5).slice(0, MAX_PROXIES);
+
+    const started = Date.now();
+    for (const proxyUrl of proxies) {
+      if (Date.now() - started > RUN_BUDGET_MS) { console.log('🕒 Run budget exhausted.'); break; }
+      const minted = await mintWithProxy(proxyUrl);
+      if (!minted) continue;
+
+      console.log('🔎 Verifying cookie through same proxy + UA...');
+      const check = await verifyClearance(proxyUrl, minted.clearance, minted.userAgent);
+      if (!check.ok) {
+        console.log(`❌ Verification failed (${check.why}) — NOT pushing. Next proxy.`);
+        continue;
+      }
+      const payload = { clearance: minted.clearance, proxyUrl, userAgent: minted.userAgent };
+      console.log('✅ Verified. Pushing to services...');
+      await pushRender(payload);
+      await pushWorker(payload);
+      console.log('🎉 Done.');
+      process.exit(0);
+    }
+    console.log('⚠️ All Webshare proxies failed. Trying free proxies...');
   }
-  throw new Error('All Webshare proxies failed (mint or verify).');
+
+  // 3) Free proxy fallback
+  const freeProxies = await fetchFreeProxies();
+  const workingFree = await findWorkingHttpProxies(freeProxies.slice(0, 20));
+  
+  if (workingFree.length === 0) {
+    throw new Error('No working free proxies found.');
+  }
+
+  console.log(`🆓 Testing ${workingFree.length} verified free proxies in Chrome...`);
+  for (let i = 0; i < workingFree.length; i++) {
+    const proxyUrl = workingFree[i];
+    console.log(`\n[${i + 1}/${workingFree.length}] Minting with free proxy...`);
+    const minted = await mintWithProxy(proxyUrl);
+    
+    if (minted) {
+      const check = await verifyClearance(proxyUrl, minted.clearance, minted.userAgent);
+      if (check.ok) {
+        const payload = { clearance: minted.clearance, proxyUrl, userAgent: minted.userAgent };
+        console.log('✅ Verified free proxy. Pushing to services...');
+        await pushRender(payload);
+        await pushWorker(payload);
+        console.log('🎉 Done with free proxy.');
+        process.exit(0);
+      }
+      console.log(`❌ Free proxy verification failed (${check.why}). Next.`);
+    }
+  }
+
+  throw new Error('All proxies (Webshare + free) failed.');
 }
 
 run().catch((err) => { console.error('❌ Failed:', err.message); process.exit(1); });
