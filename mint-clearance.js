@@ -2,12 +2,13 @@ const { chromium } = require('patchright');
 const https = require('https');
 const { HttpsProxyAgent } = require('https-proxy-agent');
 
-const RENDER_URL = process.env.RENDER_URL;           // https://xxx.onrender.com/admin/clearance
-const WORKER_URL = process.env.WORKER_URL || '';     // optional
+const RENDER_URL = process.env.RENDER_URL; // full URL: https://xxx.onrender.com/admin/clearance
+const WORKER_URL = (process.env.WORKER_URL || '').trim().replace(/\/+$/, '');
 const ADMIN_SECRET = process.env.ADMIN_SECRET;
 const WEBSHARE_API_KEY = process.env.WEBSHARE_API_KEY || '';
-const WEBSHARE_PROXY_URL = (process.env.WEBSHARE_PROXY_URL || '').trim(); // optional single STICKY proxy
+const WEBSHARE_PROXY_URL = (process.env.WEBSHARE_PROXY_URL || '').trim();
 const MAX_PROXIES = parseInt(process.env.MAX_PROXIES || '8', 10);
+const FORCE_MINT = /^(1|true|yes)$/i.test(process.env.FORCE_MINT || '');
 
 const TARGET = 'https://anything.rip/';
 const TEST_YT = 'https://youtu.be/pCa9_1ARPgs';
@@ -15,7 +16,9 @@ const RUN_BUDGET_MS = 12 * 60 * 1000;
 
 process.on('unhandledRejection', (e) => console.error('Unhandled:', e?.message || e));
 
-// ---------- Webshare proxy list (dedicated/sticky IPs, NOT rotating) ----------
+const safeLog = (p) => p.replace(/:\/\/[^@]+@/, '://***@');
+
+// ---- Webshare sticky proxy list ----
 async function fetchWebshareProxies() {
   const out = [];
   let url = 'https://proxy.webshare.io/api/v2/proxy/list/?mode=direct&page=1&page_size=100';
@@ -43,9 +46,6 @@ function parseProxyForChrome(proxyUrl) {
   return cfg;
 }
 
-const safeLog = (p) => p.replace(/:\/\/[^@]+@/, '://***@');
-
-// ---------- Turnstile: click the CHECKBOX (left side), not the center ----------
 async function clickTurnstile(page) {
   for (const frame of page.frames()) {
     if (!frame.url().includes('challenges.cloudflare.com')) continue;
@@ -60,26 +60,32 @@ async function clickTurnstile(page) {
   return false;
 }
 
-// ---------- Mint: headful (xvfb), NO UA override, capture the REAL UA ----------
+// ---- Mint (only runs when the existing cookie is dead) ----
 async function mintWithProxy(proxyUrl) {
   console.log(`\n🔐 Minting via ${safeLog(proxyUrl)}`);
   const browser = await chromium.launch({
-    headless: false, // xvfb-run in CI
+    headless: false,
     channel: 'chrome',
     proxy: parseProxyForChrome(proxyUrl),
     args: ['--no-sandbox', '--disable-dev-shm-usage'],
   });
   const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+
+  // Bandwidth saver: kill images/fonts/media. Scripts/CSS/HTML stay (Turnstile needs them).
+  await context.route('**/*', (route) => {
+    const t = route.request().resourceType();
+    if (['image', 'media', 'font'].includes(t)) return route.abort();
+    return route.continue();
+  });
+
   const page = await context.newPage();
   try {
     await page.goto(TARGET, { waitUntil: 'domcontentloaded', timeout: 45000 });
-
     const html = await page.content();
     if (/access denied|you have been blocked|cf-error-details/i.test(html)) {
       console.log('⛔ Cloudflare hard-blocked this IP — skipping.');
       return null;
     }
-
     const input = page.locator('#_08e130, textarea, input[type="url"], input[type="text"]').first();
     await input.waitFor({ state: 'visible', timeout: 20000 });
     await input.fill(TEST_YT);
@@ -98,7 +104,7 @@ async function mintWithProxy(proxyUrl) {
       await clickTurnstile(page);
       await page.waitForTimeout(1500);
     }
-    console.log('⏱️ No clearance cookie within 60s (Turnstile did not pass on this IP).');
+    console.log('⏱️ No clearance cookie within 60s on this IP.');
     return null;
   } catch (err) {
     console.log(`⚠️ Browser failed: ${(err.message || '').slice(0, 120)}`);
@@ -108,10 +114,10 @@ async function mintWithProxy(proxyUrl) {
   }
 }
 
-// ---------- VERIFY through the SAME proxy + SAME UA before pushing ----------
+// ---- Cheap check (~1-2KB): open SSE through same proxy+UA, kill on first event ----
 function verifyClearance(proxyUrl, clearance, userAgent) {
   return new Promise((resolve) => {
-    const agent = new HttpsProxyAgent(proxyUrl);
+    const agent = proxyUrl ? new HttpsProxyAgent(proxyUrl) : undefined;
     let settled = false;
     let req;
     const done = (ok, why) => {
@@ -119,7 +125,7 @@ function verifyClearance(proxyUrl, clearance, userAgent) {
       settled = true;
       clearTimeout(timer);
       try { req.destroy(); } catch {}
-      try { agent.destroy(); } catch {}
+      try { agent && agent.destroy(); } catch {}
       resolve({ ok, why });
     };
     const timer = setTimeout(() => done(false, 'verify timeout'), 20000);
@@ -156,29 +162,61 @@ function verifyClearance(proxyUrl, clearance, userAgent) {
   });
 }
 
-// ---------- Push (Render required, Worker best-effort) ----------
-async function pushToServices(payload) {
-  const body = JSON.stringify(payload);
-  const headers = { 'Content-Type': 'application/json', 'x-admin-secret': ADMIN_SECRET };
-
-  const res = await fetch(RENDER_URL, { method: 'POST', headers, body, signal: AbortSignal.timeout(20000) });
+async function pushRender(payload) {
+  const res = await fetch(RENDER_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-admin-secret': ADMIN_SECRET },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(20000),
+  });
   const text = await res.text();
   console.log(`🚀 Render (${res.status}): ${text.slice(0, 200)}`);
   if (!res.ok) throw new Error(`Render rejected update: HTTP ${res.status}`);
-
-  if (WORKER_URL) {
-    try {
-      const r2 = await fetch(WORKER_URL, { method: 'POST', headers, body, signal: AbortSignal.timeout(20000) });
-      console.log(`☁️ Worker (${r2.status}): ${(await r2.text()).slice(0, 200)}`);
-    } catch (e) { console.log('Worker push failed (non-fatal):', e.message); }
-  }
 }
 
-// ---------- Main ----------
+async function pushWorker(payload) {
+  if (!WORKER_URL) return;
+  try {
+    const r = await fetch(WORKER_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-admin-secret': ADMIN_SECRET },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(20000),
+    });
+    console.log(`☁️ Worker (${r.status}): ${(await r.text()).slice(0, 200)}`);
+  } catch (e) { console.log('Worker push failed (non-fatal):', e.message); }
+}
+
 async function run() {
   if (!RENDER_URL || !ADMIN_SECRET) throw new Error('Missing RENDER_URL or ADMIN_SECRET');
-  if (!WEBSHARE_API_KEY && !WEBSHARE_PROXY_URL) throw new Error('Set WEBSHARE_API_KEY (recommended) or WEBSHARE_PROXY_URL');
 
+  // 1) VALIDATE FIRST — if the current cookie still works, skip minting (~2MB saved).
+  if (!FORCE_MINT) {
+    try {
+      const cur = await fetch(RENDER_URL, {
+        headers: { 'x-admin-secret': ADMIN_SECRET },
+        signal: AbortSignal.timeout(15000),
+      });
+      if (cur.ok) {
+        const state = await cur.json();
+        if (state.clearance && state.proxyUrl) {
+          console.log('🔎 Checking existing cookie (cheap SSE probe)...');
+          const check = await verifyClearance(state.proxyUrl, state.clearance, state.userAgent);
+          if (check.ok) {
+            await pushWorker({ clearance: state.clearance, proxyUrl: state.proxyUrl, userAgent: state.userAgent });
+            console.log('✅ Existing cookie still valid — skipped minting. Done.');
+            process.exit(0);
+          }
+          console.log(`⚠️ Existing cookie dead (${check.why}) — minting a fresh one.`);
+        }
+      }
+    } catch (e) {
+      console.log('Could not fetch current state:', e.message, '— minting fresh.');
+    }
+  }
+
+  // 2) MINT via Webshare sticky proxies.
+  if (!WEBSHARE_API_KEY && !WEBSHARE_PROXY_URL) throw new Error('Set WEBSHARE_API_KEY or WEBSHARE_PROXY_URL');
   let proxies = [];
   if (WEBSHARE_API_KEY) {
     proxies = await fetchWebshareProxies();
@@ -186,30 +224,28 @@ async function run() {
   }
   if (WEBSHARE_PROXY_URL) proxies.unshift(WEBSHARE_PROXY_URL);
   if (!proxies.length) throw new Error('Webshare returned no valid proxies.');
-
-  // shuffle so you don't hammer the same IP every hour, cap attempts
   proxies = proxies.sort(() => Math.random() - 0.5).slice(0, MAX_PROXIES);
 
   const started = Date.now();
   for (const proxyUrl of proxies) {
     if (Date.now() - started > RUN_BUDGET_MS) { console.log('🕒 Run budget exhausted.'); break; }
-
     const minted = await mintWithProxy(proxyUrl);
     if (!minted) continue;
 
     console.log('🔎 Verifying cookie through same proxy + UA...');
     const check = await verifyClearance(proxyUrl, minted.clearance, minted.userAgent);
     if (!check.ok) {
-      console.log(`❌ Verification failed (${check.why}) — NOT pushing. Trying next proxy.`);
+      console.log(`❌ Verification failed (${check.why}) — NOT pushing. Next proxy.`);
       continue;
     }
-
-    console.log('✅ Verified working. Pushing to services...');
-    await pushToServices({ clearance: minted.clearance, proxyUrl, userAgent: minted.userAgent });
+    const payload = { clearance: minted.clearance, proxyUrl, userAgent: minted.userAgent };
+    console.log('✅ Verified. Pushing to services...');
+    await pushRender(payload);
+    await pushWorker(payload);
     console.log('🎉 Done.');
     process.exit(0);
   }
-  throw new Error('All Webshare proxies failed (mint or verify). See logs above for which stage failed.');
+  throw new Error('All Webshare proxies failed (mint or verify).');
 }
 
 run().catch((err) => { console.error('❌ Failed:', err.message); process.exit(1); });
