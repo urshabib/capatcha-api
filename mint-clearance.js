@@ -9,6 +9,7 @@ const WEBSHARE_API_KEY = process.env.WEBSHARE_API_KEY || '';
 const WEBSHARE_PROXY_URL = (process.env.WEBSHARE_PROXY_URL || '').trim();
 const MAX_PROXIES = parseInt(process.env.MAX_PROXIES || '8', 10);
 const FORCE_MINT = /^(1|true|yes)$/i.test(process.env.FORCE_MINT || '');
+const MINT_CONCURRENCY = parseInt(process.env.MINT_CONCURRENCY || '3', 10);
 
 const TARGET = 'https://anything.rip/';
 const TEST_YT = 'https://youtu.be/pCa9_1ARPgs';
@@ -40,36 +41,43 @@ async function fetchWebshareProxies() {
   return out;
 }
 
-// ---- Free proxy sources ----
+// ---- Free proxy sources (frequently validated HTTP/HTTPS feeds) ----
 const FREE_PROXY_FEEDS = [
+  'https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=http&proxy_format=protocolipport&format=text&timeout=5000',
+  'https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/http/data.txt',
+  'https://vakhov.github.io/fresh-proxy-list/http.txt',
+  'https://vakhov.github.io/fresh-proxy-list/https.txt',
+  'https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/http.txt',
   'https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt',
   'https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt',
 ];
 
 async function fetchAllFreeProxies() {
   const set = new Set();
-  for (const url of FREE_PROXY_FEEDS) {
-    try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
-      if (!res.ok) continue;
-      const text = await res.text();
-      for (let line of text.split(/\r?\n/)) {
-        line = line.trim();
-        if (!line) continue;
-        if (!line.startsWith('http://') && !line.startsWith('https://')) {
-          line = `http://${line}`;
+  await Promise.allSettled(
+    FREE_PROXY_FEEDS.map(async (url) => {
+      try {
+        const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
+        if (!res.ok) return;
+        const text = await res.text();
+        for (let line of text.split(/\r?\n/)) {
+          line = line.trim();
+          if (!line || line.startsWith('#')) continue;
+          if (!line.startsWith('http://') && !line.startsWith('https://')) {
+            line = `http://${line}`;
+          }
+          try {
+            new URL(line);
+            set.add(line);
+          } catch {}
         }
-        try {
-          new URL(line);
-          set.add(line);
-        } catch {}
-      }
-    } catch {}
-  }
+      } catch {}
+    })
+  );
   return [...set].sort(() => Math.random() - 0.5);
 }
 
-function testHttpProxy(proxyUrl, timeoutMs = 6000) {
+function testHttpProxy(proxyUrl, timeoutMs = 4500) {
   return new Promise((resolve) => {
     const start = Date.now();
     let settled = false;
@@ -107,7 +115,7 @@ async function findWorkingHttpProxies(proxiesToTest) {
   const working = [];
   for (let i = 0; i < proxiesToTest.length; i += 50) {
     const batch = proxiesToTest.slice(i, i + 50);
-    const results = await Promise.all(batch.map((p) => testHttpProxy(p, 6000)));
+    const results = await Promise.all(batch.map((p) => testHttpProxy(p, 4500)));
     for (const r of results) if (r) working.push(r);
   }
   working.sort((a, b) => a.ms - b.ms);
@@ -136,7 +144,8 @@ async function clickTurnstile(page) {
   return false;
 }
 
-async function mintWithProxy(proxyUrl) {
+async function mintWithProxy(proxyUrl, shouldAbort = () => false) {
+  if (shouldAbort()) return null;
   console.log(`\n🔐 Minting via ${safeLog(proxyUrl)}`);
   const browser = await chromium.launch({
     headless: false,
@@ -154,34 +163,36 @@ async function mintWithProxy(proxyUrl) {
 
   const page = await context.newPage();
   try {
-    await page.goto(TARGET, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    await page.goto(TARGET, { waitUntil: 'domcontentloaded', timeout: 25000 });
+    if (shouldAbort()) return null;
+
     const html = await page.content();
     if (/access denied|you have been blocked|cf-error-details/i.test(html)) {
-      console.log('⛔ Cloudflare hard-blocked this IP — skipping.');
+      console.log(`⛔ Cloudflare hard-blocked ${safeLog(proxyUrl)} — skipping.`);
       return null;
     }
     const input = page.locator('#_08e130, textarea, input[type="url"], input[type="text"]').first();
-    await input.waitFor({ state: 'visible', timeout: 20000 });
+    await input.waitFor({ state: 'visible', timeout: 15000 });
     await input.fill(TEST_YT);
-    await page.waitForTimeout(1200);
+    await page.waitForTimeout(1000);
     await page.locator('button[type="submit"], form button').first().click();
 
-    const deadline = Date.now() + 60000;
-    while (Date.now() < deadline) {
+    const deadline = Date.now() + 28000;
+    while (Date.now() < deadline && !shouldAbort()) {
       const cookies = await context.cookies(TARGET);
       const found = cookies.find((c) => c.name === 'clearance' && c.value);
       if (found) {
         const userAgent = await page.evaluate(() => navigator.userAgent);
-        console.log('🍪 Cookie minted. UA:', userAgent);
+        console.log(`🍪 Cookie minted via ${safeLog(proxyUrl)}. UA: ${userAgent}`);
         return { clearance: found.value, userAgent };
       }
       await clickTurnstile(page);
       await page.waitForTimeout(1500);
     }
-    console.log('⏱️ No clearance cookie within 60s on this IP.');
+    if (!shouldAbort()) console.log(`⏱️ No clearance cookie within 28s on ${safeLog(proxyUrl)}.`);
     return null;
   } catch (err) {
-    console.log(`⚠️ Browser failed: ${(err.message || '').slice(0, 120)}`);
+    if (!shouldAbort()) console.log(`⚠️ Browser failed (${safeLog(proxyUrl)}): ${(err.message || '').slice(0, 120)}`);
     return null;
   } finally {
     await browser.close().catch(() => {});
@@ -201,7 +212,7 @@ function verifyClearance(proxyUrl, clearance, userAgent) {
       try { agent && agent.destroy(); } catch {}
       resolve({ ok, why });
     };
-    const timer = setTimeout(() => done(false, 'verify timeout'), 20000);
+    const timer = setTimeout(() => done(false, 'verify timeout'), 15000);
     try {
       req = https.request({
         hostname: 'anything.rip',
@@ -257,11 +268,40 @@ async function pushWorker(payload) {
   } catch (e) { console.log('Worker push failed (non-fatal):', e.message); }
 }
 
+async function mintBatchConcurrently(proxies, started) {
+  let idx = 0;
+  let winner = null;
+  const shouldAbort = () => Boolean(winner) || Date.now() - started >= RUN_BUDGET_MS;
+
+  const worker = async () => {
+    while (!shouldAbort()) {
+      const i = idx++;
+      if (i >= proxies.length) break;
+      const proxyUrl = proxies[i];
+      console.log(`\n[${i + 1}/${proxies.length}] Trying ${safeLog(proxyUrl)}...`);
+      const minted = await mintWithProxy(proxyUrl, shouldAbort);
+      if (!minted || shouldAbort()) continue;
+
+      const check = await verifyClearance(proxyUrl, minted.clearance, minted.userAgent);
+      if (check.ok) {
+        if (!winner) {
+          winner = { clearance: minted.clearance, proxyUrl, userAgent: minted.userAgent };
+        }
+        return;
+      }
+      console.log(`❌ Verification failed for ${safeLog(proxyUrl)} (${check.why}).`);
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(MINT_CONCURRENCY, proxies.length) }, worker));
+  return winner;
+}
+
 async function run() {
   if (!RENDER_URL || !ADMIN_SECRET) throw new Error('Missing RENDER_URL or ADMIN_SECRET');
   const started = Date.now();
 
-  // 1) VALIDATE FIRST — only skip if not forced AND cookie is < 45 mins old AND still alive.
+  // 1) VALIDATE FIRST — only skip if not forced AND cookie is fresh AND still alive.
   if (!FORCE_MINT) {
     try {
       const cur = await fetch(RENDER_URL, {
@@ -281,7 +321,7 @@ async function run() {
           }
           console.log(`⚠️ Existing cookie dead (${check.why}) — minting a fresh one.`);
         } else {
-          console.log('⏰ Cookie missing or older than 45m — minting a fresh one.');
+          console.log('⏰ Cookie missing or stale — minting a fresh one.');
         }
       }
     } catch (e) {
@@ -305,30 +345,22 @@ async function run() {
     if (WEBSHARE_PROXY_URL) proxies.unshift(WEBSHARE_PROXY_URL);
     proxies = proxies.sort(() => Math.random() - 0.5).slice(0, MAX_PROXIES);
 
-    for (const proxyUrl of proxies) {
-      if (Date.now() - started > RUN_BUDGET_MS) { console.log('🕒 Run budget exhausted.'); break; }
-      const minted = await mintWithProxy(proxyUrl);
-      if (!minted) continue;
-
-      console.log('🔎 Verifying cookie through same proxy + UA...');
-      const check = await verifyClearance(proxyUrl, minted.clearance, minted.userAgent);
-      if (!check.ok) {
-        console.log(`❌ Verification failed (${check.why}) — NOT pushing. Next proxy.`);
-        continue;
+    if (proxies.length) {
+      const winner = await mintBatchConcurrently(proxies, started);
+      if (winner) {
+        console.log('✅ Verified Webshare proxy. Pushing to services...');
+        await pushRender(winner);
+        await pushWorker(winner);
+        console.log('🎉 Done.');
+        process.exit(0);
       }
-      const payload = { clearance: minted.clearance, proxyUrl, userAgent: minted.userAgent };
-      console.log('✅ Verified. Pushing to services...');
-      await pushRender(payload);
-      await pushWorker(payload);
-      console.log('🎉 Done.');
-      process.exit(0);
     }
     console.log('⚠️ All Webshare proxies failed. Falling back to free proxies...');
   }
 
-  // 3) Free proxy fallback — test 200 at a time, mint with working ones, repeat next 200 until it works
+  // 3) Free proxy fallback — test 200 at a time, mint concurrently with working ones
   const allFreeProxies = await fetchAllFreeProxies();
-  console.log(`🆓 Loaded ${allFreeProxies.length} free proxies total.`);
+  console.log(`🆓 Loaded ${allFreeProxies.length} unique free proxies total.`);
 
   let offset = 0;
   let round = 1;
@@ -340,27 +372,15 @@ async function run() {
     const workingFree = await findWorkingHttpProxies(chunk);
     console.log(`✅ Found ${workingFree.length} working HTTP proxies in this batch.`);
 
-    for (let i = 0; i < workingFree.length; i++) {
-      if (Date.now() - started >= RUN_BUDGET_MS) {
-        console.log('🕒 Run budget exhausted.');
-        break;
-      }
-      const proxyUrl = workingFree[i];
-      console.log(`\n[${i + 1}/${workingFree.length}] Minting with free proxy...`);
-      const minted = await mintWithProxy(proxyUrl);
+    if (!workingFree.length) continue;
 
-      if (minted) {
-        const check = await verifyClearance(proxyUrl, minted.clearance, minted.userAgent);
-        if (check.ok) {
-          const payload = { clearance: minted.clearance, proxyUrl, userAgent: minted.userAgent };
-          console.log('✅ Verified free proxy. Pushing to services...');
-          await pushRender(payload);
-          await pushWorker(payload);
-          console.log('🎉 Done with free proxy.');
-          process.exit(0);
-        }
-        console.log(`❌ Free proxy verification failed (${check.why}). Next.`);
-      }
+    const winner = await mintBatchConcurrently(workingFree, started);
+    if (winner) {
+      console.log('✅ Verified free proxy. Pushing to services...');
+      await pushRender(winner);
+      await pushWorker(winner);
+      console.log('🎉 Done with free proxy.');
+      process.exit(0);
     }
   }
 
