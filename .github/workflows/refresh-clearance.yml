@@ -32,4 +32,4 @@ jobs:
           WEBSHARE_API_KEY: ${{ secrets.WEBSHARE_API_KEY }}
           WEBSHARE_PROXY_URL: ${{ secrets.WEBSHARE_PROXY_URL }}
           FORCE_MINT: ${{ github.event.inputs.force_mint || 'false' }}
-        run: xvfb-run --auto-servernum --server-args="-screen 0 1280x720x24" node mint-clearance.js
+        run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" node mint-clearance.js
