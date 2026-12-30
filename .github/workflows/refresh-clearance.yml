@@ -2,7 +2,6 @@ name: Refresh Clearance
 
 on:
   schedule:
-    # Runs every 45 minutes to keep the cookie fresh
     - cron: '*/45 * * * *'
   workflow_dispatch:
     inputs:
@@ -24,15 +23,10 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Install Node dependencies
+      - name: Install dependencies
         run: |
-          npm install --no-save patchright https-proxy-agent
-
-      - name: Install Patchright Browsers & System Dependencies
-        run: |
-          # Downloads the correct browser binaries and installs required OS libraries
-          npx patchright install
-          npx patchright install-deps
+          # Puppeteer automatically downloads a compatible Chrome binary during install
+          npm install --no-save puppeteer puppeteer-extra puppeteer-extra-plugin-stealth https-proxy-agent
 
       - name: Validate / mint / push
         env:
@@ -43,6 +37,4 @@ jobs:
           WEBSHARE_PROXY_URL: ${{ secrets.WEBSHARE_PROXY_URL }}
           FORCE_MINT: ${{ github.event.inputs.force_mint || 'false' }}
           MAX_PROXIES: '8'
-        # Use xvfb to provide a virtual display for the browser. 
-        # Screen resolution 1920x1080x24 exactly matches the browser window size to prevent Cloudflare detection.
         run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" node mint-clearance.js
