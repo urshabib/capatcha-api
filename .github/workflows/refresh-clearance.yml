@@ -1,29 +1,39 @@
-name: Refresh anything.rip Clearance
+name: Refresh Clearance
+
 on:
+  schedule:
+    # Runs every 45 minutes to keep the cookie fresh
+    - cron: '*/45 * * * *'
   workflow_dispatch:
     inputs:
       force_mint:
-        description: 'Force re-mint even if cookie is valid'
-        type: boolean
-        default: true
-
-concurrency:
-  group: refresh-clearance
-  cancel-in-progress: false
+        description: 'Force mint a new cookie even if current one is valid'
+        required: false
+        default: 'false'
 
 jobs:
-  refresh:
+  mint-clearance:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
         with:
-          node-version: '22'
-      - name: Install Patchright & Chrome
+          node-version: '20'
+
+      - name: Install Node dependencies
         run: |
           npm install --no-save patchright https-proxy-agent
-          npx patchright install chrome
+
+      - name: Install Patchright Browsers & System Dependencies
+        run: |
+          # Downloads the correct browser binaries and installs required OS libraries
+          npx patchright install
+          npx patchright install-deps
+
       - name: Validate / mint / push
         env:
           RENDER_URL: ${{ secrets.RENDER_URL }}
@@ -32,4 +42,7 @@ jobs:
           WEBSHARE_API_KEY: ${{ secrets.WEBSHARE_API_KEY }}
           WEBSHARE_PROXY_URL: ${{ secrets.WEBSHARE_PROXY_URL }}
           FORCE_MINT: ${{ github.event.inputs.force_mint || 'false' }}
+          MAX_PROXIES: '8'
+        # Use xvfb to provide a virtual display for the browser. 
+        # Screen resolution 1920x1080x24 exactly matches the browser window size to prevent Cloudflare detection.
         run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" node mint-clearance.js
