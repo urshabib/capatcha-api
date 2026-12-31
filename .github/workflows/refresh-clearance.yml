@@ -1,33 +1,29 @@
-name: Refresh Clearance
-
+name: Refresh anything.rip Clearance
 on:
-  schedule:
-    - cron: '*/45 * * * *'
   workflow_dispatch:
     inputs:
       force_mint:
-        description: 'Force mint a new cookie even if current one is valid'
-        required: false
-        default: 'false'
+        description: 'Force re-mint even if cookie is valid'
+        type: boolean
+        default: true
+
+concurrency:
+  group: refresh-clearance
+  cancel-in-progress: false
 
 jobs:
-  mint-clearance:
+  refresh:
     runs-on: ubuntu-latest
-    
+    timeout-minutes: 15
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: '20'
-
-      - name: Install dependencies
+          node-version: '22'
+      - name: Install Patchright & Chrome
         run: |
-          # Puppeteer automatically downloads a compatible Chrome binary during install
-          npm install --no-save puppeteer puppeteer-extra puppeteer-extra-plugin-stealth https-proxy-agent
-
+          npm install --no-save patchright https-proxy-agent
+          npx patchright install chrome
       - name: Validate / mint / push
         env:
           RENDER_URL: ${{ secrets.RENDER_URL }}
@@ -36,5 +32,4 @@ jobs:
           WEBSHARE_API_KEY: ${{ secrets.WEBSHARE_API_KEY }}
           WEBSHARE_PROXY_URL: ${{ secrets.WEBSHARE_PROXY_URL }}
           FORCE_MINT: ${{ github.event.inputs.force_mint || 'false' }}
-          MAX_PROXIES: '8'
-        run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" node mint-clearance.js
+        run: xvfb-run --auto-servernum --server-args="-screen 0 1280x720x24" node mint-clearance.js
